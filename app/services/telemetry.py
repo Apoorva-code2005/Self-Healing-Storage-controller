@@ -9,6 +9,7 @@ import uuid
 
 from app.config import AppConfig, ThresholdsConfig
 from app.db.repository import record_prediction, record_telemetry
+from app.memory_manager import memory_manager
 from app.services.predictor import get_default_predictor
 from app.storage.adapter import StorageAdapter
 
@@ -139,7 +140,10 @@ def collect_observed_telemetry(
             "anomaly_flag": anomaly_flag,
             "explanation": explanation,
         }
-        record_prediction(conn, pred, node_status=status)
+        record_prediction(conn, pred, node_status=status)  # L3 write + L1 state write-through
+        memory_manager.ring_buffer.push(
+            r.node_id, ts, telem["latency_ms"], telem["error_rate"], risk_score
+        )
 
         # Structured event logging
         log_structured_event(
@@ -218,7 +222,16 @@ def ingest_telemetry_record(
         "anomaly_flag": anomaly_flag,
         "explanation": explanation,
     }
-    record_prediction(conn, pred, node_status=status)
+    record_prediction(conn, pred, node_status=status)  # L3 write + L1 state write-through
+
+    # L1 ring buffer: keep the recent telemetry window for this node in RAM
+    memory_manager.ring_buffer.push(
+        record["node_id"],
+        record["timestamp_utc"],
+        record.get("latency_ms"),
+        record.get("error_rate"),
+        risk_score,
+    )
 
     log_structured_event(
         "telemetry_ingested",

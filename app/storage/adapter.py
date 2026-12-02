@@ -3,12 +3,15 @@ from __future__ import annotations
 import hashlib
 import io
 import time
-from typing import Dict, List, Optional, Set
+from typing import TYPE_CHECKING, Dict, List, Optional, Set
 import boto3
 from botocore.config import Config
 from pydantic import BaseModel, Field
 
 from app.config import NodeConfig
+
+if TYPE_CHECKING:  # pragma: no cover
+    from app.memory_manager import MigrationBufferPool
 
 CHUNK_SIZE = 1024 * 1024  # 1 MiB
 
@@ -187,12 +190,18 @@ class StorageAdapter:
         target_node_id: str,
         key: str,
         bucket: str = "objects",
+        buffer_pool: Optional["MigrationBufferPool"] = None,
     ) -> int:
         """Copies key from source_node to target_node in 1 MiB chunks.
 
         Returns bytes_copied. Respects fencing on both nodes.
         The source is never modified or deleted.
         If the target already holds the key it is overwritten.
+        If buffer_pool is given, each 1 MiB chunk read/write holds one L2 slot
+        (raises BufferPoolExhausted when no slot is free).
+
+        Note: chunks are still assembled into one body before the single
+        put_object call, so peak RAM for one copy is the object size.
         """
         # Validate both nodes are reachable before touching anything
         src_client = self.get_client(source_node_id)  # raises if fenced/unknown
@@ -204,11 +213,17 @@ class StorageAdapter:
         buf = io.BytesIO()
         bytes_copied = 0
         while True:
-            chunk = body.read(CHUNK_SIZE)
-            if not chunk:
-                break
-            buf.write(chunk)
-            bytes_copied += len(chunk)
+            if buffer_pool is not None:
+                buffer_pool.acquire_nowait()
+            try:
+                chunk = body.read(CHUNK_SIZE)
+                if not chunk:
+                    break
+                buf.write(chunk)
+                bytes_copied += len(chunk)
+            finally:
+                if buffer_pool is not None:
+                    buffer_pool.release()
 
         self.ensure_bucket(target_node_id, bucket=bucket)
         tgt_client = self.get_client(target_node_id)
@@ -341,11 +356,13 @@ class InMemoryStorageAdapter(StorageAdapter):
         target_node_id: str,
         key: str,
         bucket: str = "objects",
+        buffer_pool: Optional["MigrationBufferPool"] = None,
     ) -> int:
         """Copies key from source to target in 1 MiB chunks. Returns bytes_copied.
 
         Raises if either node is fenced or unreachable. Source is never modified.
         If fail_after_bytes is set on the target, raises mid-copy without committing.
+        If buffer_pool is given, each chunk holds one L2 slot while in flight.
         """
         self._check_available(source_node_id)
         self._check_available(target_node_id)
@@ -358,16 +375,22 @@ class InMemoryStorageAdapter(StorageAdapter):
         bytes_copied = 0
 
         while True:
-            chunk = stream.read(CHUNK_SIZE)
-            if not chunk:
-                break
-            if fail_at is not None and bytes_copied + len(chunk) > fail_at:
-                # Simulate mid-copy failure — do NOT commit anything to target
-                raise ConnectionError(
-                    f"Node '{target_node_id}' failed after {fail_at} bytes (test hook)"
-                )
-            chunks.append(chunk)
-            bytes_copied += len(chunk)
+            if buffer_pool is not None:
+                buffer_pool.acquire_nowait()
+            try:
+                chunk = stream.read(CHUNK_SIZE)
+                if not chunk:
+                    break
+                if fail_at is not None and bytes_copied + len(chunk) > fail_at:
+                    # Simulate mid-copy failure — do NOT commit anything to target
+                    raise ConnectionError(
+                        f"Node '{target_node_id}' failed after {fail_at} bytes (test hook)"
+                    )
+                chunks.append(chunk)
+                bytes_copied += len(chunk)
+            finally:
+                if buffer_pool is not None:
+                    buffer_pool.release()
 
         # Only commit once all chunks are collected successfully
         if target_node_id not in self._storage:

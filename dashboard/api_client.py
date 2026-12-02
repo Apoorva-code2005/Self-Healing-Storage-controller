@@ -110,3 +110,55 @@ class ControllerClient:
         )
         resp.raise_for_status()
         return resp.json()
+
+    def get_memory_metrics(self) -> Dict[str, Any]:
+        """Fetches L1/L2 memory telemetry from GET /metrics/memory.
+
+        Never raises: if the controller is unreachable or predates the
+        endpoint, returns {"available": False, "error": "..."}.
+        """
+        try:
+            resp = requests.get(f"{self.base_url}/metrics/memory", timeout=self.timeout)
+            resp.raise_for_status()
+            data = resp.json()
+        except Exception as exc:  # network error, 404, bad JSON
+            return {"available": False, "error": str(exc)}
+        if not isinstance(data, dict):
+            return {"available": False, "error": "Unexpected response format"}
+        data.setdefault("available", True)
+        return data
+
+    def upload_object(
+        self,
+        filename: str,
+        data: bytes,
+        criticality: int = 4,
+        required_replica_count: int = 2,
+        target_node_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Uploads a file to POST /objects with optional target_node_id placement."""
+        params: Dict[str, Any] = {}
+        if target_node_id:
+            params["target_node_id"] = target_node_id
+        resp = requests.post(
+            f"{self.base_url}/objects",
+            params=params,
+            files={"file": (filename, data, "application/octet-stream")},
+            data={
+                "criticality": str(criticality),
+                "required_replica_count": str(required_replica_count),
+            },
+            timeout=max(self.timeout, 30.0),
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    def ingest_telemetry(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Posts a single real-time SMART telemetry record to POST /telemetry/ingest."""
+        resp = requests.post(
+            f"{self.base_url}/telemetry/ingest",
+            json=payload,
+            timeout=self.timeout,
+        )
+        resp.raise_for_status()
+        return resp.json()

@@ -5,12 +5,21 @@ Observability, Monitoring, and Failure Injection Control UI.
 """
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import sys
 import time
 from typing import Any, Dict, List
 import pandas as pd
 import streamlit as st
+
+# Ensure local controller traffic bypasses any system/campus HTTP proxy
+_no_proxy = os.environ.get("NO_PROXY", "")
+for _host in ("127.0.0.1", "localhost"):
+    if _host not in _no_proxy:
+        _no_proxy = f"{_no_proxy},{_host}" if _no_proxy else _host
+os.environ["NO_PROXY"] = _no_proxy
+os.environ["no_proxy"] = _no_proxy
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
@@ -20,6 +29,13 @@ try:
     from dashboard.api_client import ControllerClient, format_bytes, format_risk_level
 except ModuleNotFoundError:
     from api_client import ControllerClient, format_bytes, format_risk_level
+
+from scripts.stream_realtime_dataset import (
+    DEFAULT_CSV_PATH,
+    build_real_workload_files,
+    load_backblaze_csv,
+    sample_live_host_metrics,
+)
 
 st.set_page_config(
     page_title="Self-Healing Storage Controller",
@@ -272,18 +288,242 @@ def render_failure_injection_controller(client: ControllerClient) -> None:
             except Exception as exc:
                 st.error(f"Recovery request failed: {exc}")
 
+    st.markdown("---")
+    render_realtime_dataset_stream(client)
+
+
+def _step_realtime_stream(
+    client: ControllerClient,
+    rows: List[Dict[str, Any]],
+    live_host: bool,
+    auto_recover: bool,
+) -> None:
+    """Advances the UI real-time Backblaze CSV stream by one row."""
+    cursor = int(st.session_state.get("rt_stream_cursor", 0))
+    if cursor >= len(rows):
+        st.session_state["rt_stream_active"] = False
+        return
+
+    row = rows[cursor]
+    payload: Dict[str, Any] = {
+        "node_id": row["node_id"],
+        "serial_number": row["serial_number"],
+        "date": row["date"],
+        "source_type": "replayed",
+        "latency_ms": float(row["latency_ms"]),
+        "error_rate": float(row["error_rate"]),
+        "load_metric": 0.15,
+        "reachable": True,
+        "failure": int(row.get("failure", 0)),
+        "smart_5_raw": float(row["smart_5_raw"]),
+        "smart_9_raw": float(row["smart_9_raw"]),
+        "smart_187_raw": float(row["smart_187_raw"]),
+        "smart_194_raw": float(row["smart_194_raw"]),
+        "smart_197_raw": float(row["smart_197_raw"]),
+        "smart_198_raw": float(row["smart_198_raw"]),
+    }
+    if live_host:
+        host = sample_live_host_metrics()
+        payload["latency_ms"] = round(payload["latency_ms"] + host["latency_jitter_ms"], 2)
+        payload["load_metric"] = host["load_metric"]
+
+    ingest_res = client.ingest_telemetry(payload)
+    mem_res = client.get_memory_metrics()
+    pred = ingest_res.get("prediction", {})
+    status = ingest_res.get("node_status", "healthy")
+
+    recovered: set[str] = st.session_state.setdefault("rt_recovered_nodes", set())
+    if auto_recover and status == "degraded" and row["node_id"] not in recovered:
+        recovered.add(row["node_id"])
+        try:
+            client.trigger_recovery(node_id=row["node_id"], mode="priority")
+        except Exception:
+            pass
+
+    history: List[Dict[str, Any]] = st.session_state.setdefault("rt_stream_history", [])
+    l1_hit = float(mem_res.get("l1_cache", {}).get("hit_rate", 0.0)) * 100.0 if mem_res.get("available") else 0.0
+    l2_mib = float(mem_res.get("l2_buffer_pool", {}).get("allocated_mib", 0.0)) if mem_res.get("available") else 0.0
+    history.append({
+        "Tick": cursor + 1,
+        "Node": row["node_id"],
+        "Drive Serial": row["serial_number"],
+        "SMART_197": int(row["smart_197_raw"]),
+        "Risk (Pf)": f"{float(pred.get('risk_score', 0.0)):.3f}",
+        "Status": status.upper(),
+        "L1 Hit %": f"{l1_hit:.1f}%",
+        "L2 RAM (MiB)": f"{l2_mib:.1f}",
+    })
+    st.session_state["rt_stream_cursor"] = cursor + 1
+    if cursor + 1 >= len(rows):
+        st.session_state["rt_stream_active"] = False
+
+
+def render_realtime_dataset_stream(client: ControllerClient) -> None:
+    st.header("📡 Real-Time Dataset Stream")
+    st.caption(
+        "Seed realistic workload files onto a target node and stream chronological Backblaze S.M.A.R.T. "
+        "telemetry ticks into the controller (enable Auto-Refresh in the sidebar for continuous playback)."
+    )
+
+    c_cfg1, c_cfg2, c_cfg3 = st.columns([2, 1, 1])
+    with c_cfg1:
+        csv_path = st.text_input("Backblaze CSV Path", value=str(DEFAULT_CSV_PATH))
+    with c_cfg2:
+        seed_node = st.selectbox("Workload Target Node", options=["node-2", "node-1", "node-3"], index=0)
+    with c_cfg3:
+        live_host = st.checkbox("Blend Live Host Stats", value=False)
+        auto_recover = st.checkbox("Auto-Trigger Recovery on Degraded", value=True)
+
+    # Step A: One-click workload seeding
+    if st.button("📦 Seed Real Workload Files", key="btn_seed_realtime_workload"):
+        try:
+            files = build_real_workload_files(large_file_mib=6)
+            seeded_rows = []
+            for item in files:
+                res = client.upload_object(
+                    filename=item["filename"],
+                    data=item["data"],
+                    criticality=item["criticality"],
+                    required_replica_count=item["required_replica_count"],
+                    target_node_id=seed_node,
+                )
+                seeded_rows.append({
+                    "Filename": item["filename"],
+                    "Size": format_bytes(len(item["data"])),
+                    "Criticality": item["criticality"],
+                    "Replicas": item["required_replica_count"],
+                    "Node": res.get("origin_node_id", seed_node),
+                    "SHA-256": (res.get("checksum_sha256") or "")[:16] + "...",
+                })
+            st.success(f"Seeded {len(seeded_rows)} real workload files onto {seed_node}.")
+            st.dataframe(pd.DataFrame(seeded_rows), use_container_width=True)
+        except Exception as exc:
+            st.error(f"Workload seeding failed: {exc}")
+
+    # Step B: Load CSV & stream controls
+    try:
+        rows = load_backblaze_csv(csv_path, default_node_id=seed_node)
+    except Exception as exc:
+        st.error(f"Could not load CSV '{csv_path}': {exc}")
+        return
+
+    st.session_state.setdefault("rt_stream_active", False)
+    st.session_state.setdefault("rt_stream_cursor", 0)
+    st.session_state.setdefault("rt_stream_history", [])
+
+    b1, b2, b3, b4 = st.columns(4)
+    if b1.button("▶️ Start / Resume Stream", type="primary"):
+        st.session_state["rt_stream_active"] = True
+    if b2.button("⏹️ Pause Stream"):
+        st.session_state["rt_stream_active"] = False
+    if b3.button("⏭️ Step Next Tick"):
+        try:
+            _step_realtime_stream(client, rows, live_host=live_host, auto_recover=auto_recover)
+        except Exception as exc:
+            st.error(f"Tick ingestion failed: {exc}")
+    if b4.button("🔄 Reset Stream"):
+        st.session_state["rt_stream_active"] = False
+        st.session_state["rt_stream_cursor"] = 0
+        st.session_state["rt_stream_history"] = []
+        st.session_state["rt_recovered_nodes"] = set()
+
+    # If streaming is active, advance one tick on each rerun (driven by Auto-Refresh)
+    if st.session_state.get("rt_stream_active"):
+        try:
+            _step_realtime_stream(client, rows, live_host=live_host, auto_recover=auto_recover)
+        except Exception as exc:
+            st.session_state["rt_stream_active"] = False
+            st.error(f"Stream stopped due to error: {exc}")
+
+    cursor = int(st.session_state.get("rt_stream_cursor", 0))
+    total = max(len(rows), 1)
+    st.progress(
+        min(1.0, cursor / total),
+        text=f"Real-Time Stream Progress: {cursor} / {len(rows)} ticks "
+        f"({'RUNNING' if st.session_state.get('rt_stream_active') else 'PAUSED'})",
+    )
+
+    history = st.session_state.get("rt_stream_history", [])
+    if history:
+        st.dataframe(pd.DataFrame(history), use_container_width=True)
+
+
+def render_memory_architecture(client: ControllerClient) -> None:
+    st.header("🧠 Memory Architecture (L1/L2)")
+    st.caption(
+        "L1 = hot runtime cache + telemetry ring buffers · L2 = bounded migration buffer pool · "
+        "L3 = SQLite (durable, source of truth) · L4 = MinIO object storage"
+    )
+    mem = client.get_memory_metrics()
+    if not mem.get("available", True):
+        st.warning(f"Memory metrics unavailable: {mem.get('error', 'unknown error')}")
+        return
+
+    cache = mem.get("l1_cache", {})
+    pool = mem.get("l2_buffer_pool", {})
+    rings = mem.get("l1_ring_buffers", {})
+
+    allocated_mib = float(pool.get("allocated_mib", 0.0))
+    ceiling_mib = float(pool.get("ceiling_mib", 16.0)) or 16.0
+
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric(
+        "L1 Cache Hit Rate",
+        f"{float(cache.get('hit_rate', 0.0)) * 100:.1f}%",
+        f"{cache.get('hits', 0)} hits / {cache.get('misses', 0)} misses",
+        delta_color="off",
+    )
+    c2.metric("Active Leases (L1)", cache.get("active_leases", 0))
+    c3.metric(
+        "L2 Allocated RAM",
+        f"{allocated_mib:.1f} MiB",
+        f"of {ceiling_mib:.1f} MiB ceiling",
+        delta_color="off",
+    )
+    c4.metric(
+        "L2 Slots In Use",
+        f"{pool.get('slots_in_use', 0)} / {pool.get('max_slots', 16)}",
+        f"peak {pool.get('peak_slots_in_use', 0)} · backpressure {pool.get('backpressure_events', 0)}",
+        delta_color="off",
+    )
+    st.progress(
+        min(1.0, allocated_mib / ceiling_mib),
+        text=f"L2 buffer pool: {allocated_mib:.1f} / {ceiling_mib:.1f} MiB",
+    )
+
+    st.subheader("L1 Ring Buffers (per-node moving window)")
+    if not rings:
+        st.info("No telemetry samples in RAM yet. Trigger a failure simulation to populate.")
+        return
+    ring_rows = []
+    for node_id, snap in rings.items():
+        avg_lat = snap.get("avg_latency_ms")
+        avg_err = snap.get("avg_error_rate")
+        latest_risk = snap.get("latest_risk_score")
+        ring_rows.append({
+            "Node ID": node_id,
+            "Samples": f"{snap.get('sample_count', 0)} / {snap.get('capacity', 10)}",
+            "Avg Latency (ms)": f"{avg_lat:.2f}" if avg_lat is not None else "N/A",
+            "Avg Error Rate": f"{avg_err:.4f}" if avg_err is not None else "N/A",
+            "Latest Risk": f"{latest_risk:.2f}" if latest_risk is not None else "N/A",
+            "Risk Δ (window)": f"{float(snap.get('risk_delta', 0.0)):+.3f}",
+            "Last Sample": snap.get("latest_timestamp") or "",
+        })
+    st.dataframe(pd.DataFrame(ring_rows), use_container_width=True)
+
 
 def main() -> None:
     client, auto_refresh, interval_s = render_sidebar()
 
     st.title("🛡️ Self-Healing Storage Controller Dashboard")
 
-    tab1, tab2, tab3, tab4, tab5 = st.tabs([
+    tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
         "🖥️ Nodes",
         "🔮 Predictions",
         "📊 Ranked Objects",
         "🔄 Recovery & Jobs",
         "⚡ Controller Actions",
+        "🧠 Memory",
     ])
 
     with tab1:
@@ -296,6 +536,8 @@ def main() -> None:
         render_recovery_status(client)
     with tab5:
         render_failure_injection_controller(client)
+    with tab6:
+        render_memory_architecture(client)
 
     if auto_refresh:
         time.sleep(interval_s)

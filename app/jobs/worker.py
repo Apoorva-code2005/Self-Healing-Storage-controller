@@ -15,6 +15,7 @@ from typing import Any, Dict, Optional
 
 from app.config import AppConfig
 from app.jobs.evacuation import process_evacuation
+from app.memory_manager import memory_manager
 from app.services.scenario_clock import ScenarioClock
 from app.storage.adapter import StorageAdapter
 
@@ -111,6 +112,9 @@ async def run_worker(
     log.info("Evacuation worker started")
     while True:
         try:
+            # L2 backpressure: wait (without blocking the event loop) until the
+            # migration buffer pool has a free 1 MiB slot before dispatching.
+            await memory_manager.buffer_pool.wait_for_capacity()
             job_id = process_next_job(db, adapter, clock, config)
             if job_id is None:
                 await asyncio.sleep(0.2)

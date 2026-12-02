@@ -39,4 +39,9 @@ def create_connection(db_path: Optional[str | Path] = None) -> sqlite3.Connectio
     conn.execute("PRAGMA foreign_keys = ON;")
     conn.create_function("log", 1, safe_log)
 
+    # L1 node-state cache and in-process leases mirror *this* durable store;
+    # a newly opened L3 handle must start with a cold L1 cache.
+    from app.memory_manager import memory_manager
+    memory_manager.on_new_durable_store()
+
     return conn

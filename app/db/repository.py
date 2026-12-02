@@ -5,6 +5,25 @@ import sqlite3
 from typing import Any, Dict, List, Optional, Tuple
 
 from app.config import NodeConfig
+from app.memory_manager import memory_manager
+
+
+def get_node_state_cached(conn: sqlite3.Connection, node_id: str) -> Optional[Dict[str, Any]]:
+    """Node status/risk lookup through the L1 state cache (cache-aside over SQLite).
+
+    Returns {"status", "risk_score"} or None if the node does not exist.
+    """
+    cached = memory_manager.state_cache.get_node_state(node_id)
+    if cached is not None:
+        return cached
+    row = conn.execute(
+        "SELECT status, risk_score FROM nodes WHERE node_id = ?", (node_id,)
+    ).fetchone()
+    if row is None:
+        return None
+    risk = float(row[1]) if row[1] is not None else 0.0
+    memory_manager.state_cache.set_node_state(node_id, row[0], risk)
+    return {"status": row[0], "risk_score": risk}
 
 
 def sync_nodes(conn: sqlite3.Connection, node_configs: List[NodeConfig]) -> None:
@@ -351,6 +370,14 @@ def record_prediction(
 
     conn.commit()
 
+    # L1 write-through (after the durable SQLite commit)
+    if node_status is not None:
+        memory_manager.state_cache.set_node_state(
+            prediction["node_id"], node_status, float(prediction["risk_score"])
+        )
+    else:
+        memory_manager.state_cache.invalidate_node(prediction["node_id"])
+
 
 def update_node_status(
     conn: sqlite3.Connection,
@@ -380,6 +407,12 @@ def update_node_status(
             (status, now_iso, node_id),
         )
     conn.commit()
+
+    # L1 write-through on state transitions (HEALTHY / DEGRADED / FAILED / FENCED)
+    if risk_score is not None:
+        memory_manager.state_cache.set_node_state(node_id, status, risk_score)
+    else:
+        memory_manager.state_cache.invalidate_node(node_id)
 
 
 def get_latest_predictions(

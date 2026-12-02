@@ -20,10 +20,12 @@ from app.db.jobs_repo import (
     update_job,
 )
 from app.db.repository import (
+    get_node_state_cached,
     get_nodes_with_capacity,
     get_object,
 )
 from app.jobs.evacuation import _insert_replica, _register_success, _set_object_status
+from app.memory_manager import memory_manager
 from app.services.placement import select_destinations
 from app.services.priority import count_healthy_verified_replicas
 from app.services.scenario_clock import ScenarioClock
@@ -50,9 +52,9 @@ def is_node_hard_failed(
         return True
     if db is not None:
         try:
-            cursor = db.execute("SELECT status FROM nodes WHERE node_id = ?", (node_id,))
-            row = cursor.fetchone()
-            if row and row[0] in ("failed", "fenced"):
+            # L1 cache-aside lookup (falls back to SQLite on miss / TTL expiry)
+            state = get_node_state_cached(db, node_id)
+            if state and state["status"] in ("failed", "fenced"):
                 return True
         except Exception:
             pass
@@ -107,6 +109,10 @@ def process_rereplication(
     failed_node_id: str = job.get("source_node_id", "")
 
     now = clock.now_iso()
+    # L1 fast-path mutual exclusion; SQLite lease below remains authoritative
+    if not memory_manager.state_cache.acquire_lease(object_id, job_id, owner="rereplication-worker"):
+        log.info("Job %s: L1 lease busy for object %s", job_id, object_id)
+        return "lease_busy"
     acquired = acquire_lease(
         db,
         object_id=object_id,
@@ -116,6 +122,7 @@ def process_rereplication(
         ttl_s=policy.lease_ttl_s,
     )
     if not acquired:
+        memory_manager.state_cache.release_lease(object_id, job_id)
         log.info("Job %s: lease busy for object %s", job_id, object_id)
         return "lease_busy"
 
@@ -123,6 +130,7 @@ def process_rereplication(
         return _run_rereplication(job, db, adapter, clock, config, failed_node_id, object_id)
     finally:
         release_lease(db, object_id, job_id)
+        memory_manager.state_cache.release_lease(object_id, job_id)
 
 
 def _run_rereplication(
@@ -212,7 +220,10 @@ def _run_rereplication(
 
     for attempt in range(MAX_RETRIES + 1):
         try:
-            bytes_copied = adapter.copy_object(read_source_node_id, target_node_id, key)
+            bytes_copied = adapter.copy_object(
+                read_source_node_id, target_node_id, key,
+                buffer_pool=memory_manager.buffer_pool,
+            )
             duration_s = bytes_copied / max(policy.bandwidth_bytes_per_s, 1)
             clock.advance(duration_s)
             update_job(db, job_id, bytes_transferred=bytes_copied)

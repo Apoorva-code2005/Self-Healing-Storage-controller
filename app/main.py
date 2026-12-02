@@ -8,7 +8,16 @@ from email.policy import default as default_email_policy
 import hashlib
 import json
 import logging
+import os
 from pathlib import Path
+
+# Ensure local MinIO S3 endpoints bypass any system/campus HTTP proxy
+_no_proxy = os.environ.get("NO_PROXY", "")
+for _host in ("127.0.0.1", "localhost"):
+    if _host not in _no_proxy:
+        _no_proxy = f"{_no_proxy},{_host}" if _no_proxy else _host
+os.environ["NO_PROXY"] = _no_proxy
+os.environ["no_proxy"] = _no_proxy
 import sqlite3
 from typing import Any, Dict, Generator, List, Optional, Tuple
 import uuid
@@ -37,16 +46,20 @@ from app.db import (
 )
 from app.jobs.evacuation import redundancy_status
 from app.jobs.worker import process_next_job, run_worker
+from app.memory_manager import memory_manager
 from app.schemas.objects import ObjectListResponse, UploadResponse
 from app.schemas.telemetry import (
     PredictionResponse,
     SimulateFailureRequest,
     SimulateFailureResponse,
+    TelemetryIngestRequest,
+    TelemetryIngestResponse,
 )
 from app.services.failure_injection import execute_scenario, load_scenario
 from app.services.placement import select_destinations
 from app.services.priority import count_healthy_verified_replicas, rank_objects
 from app.services.scenario_clock import ScenarioClock
+from app.services.telemetry import emit_replayed_telemetry
 from app.storage.adapter import NodeReachability, StorageAdapter
 
 app_config: AppConfig = load_config()
@@ -286,8 +299,17 @@ def create_app(
         if not reachable_node_ids:
             raise HTTPException(status_code=503, detail="No reachable storage nodes available")
 
-        # Initial placement: pick reachable node with the most free virtual capacity
-        chosen_node = choose_initial_placement(db, reachable_node_ids, size_bytes)
+        # Initial placement: honor optional target_node_id, otherwise pick node with most free virtual capacity
+        target_node_id = request.query_params.get("target_node_id")
+        if target_node_id:
+            if target_node_id not in reachable_node_ids:
+                raise HTTPException(
+                    status_code=503,
+                    detail=f"Requested target node '{target_node_id}' is not reachable",
+                )
+            chosen_node = choose_initial_placement(db, [target_node_id], size_bytes)
+        else:
+            chosen_node = choose_initial_placement(db, reachable_node_ids, size_bytes)
         if not chosen_node:
             raise HTTPException(
                 status_code=507,
@@ -735,6 +757,67 @@ def create_app(
             },
             "items": page,
         }
+
+    # ------------------------------------------------------------------
+    # POST /telemetry/ingest  (Real-time Backblaze / SMART telemetry stream)
+    # ------------------------------------------------------------------
+    @application.post("/telemetry/ingest", response_model=TelemetryIngestResponse)
+    def ingest_realtime_telemetry(
+        payload: TelemetryIngestRequest,
+        adp: StorageAdapter = Depends(get_adapter),
+        db: sqlite3.Connection = Depends(get_db_session),
+    ) -> TelemetryIngestResponse:
+        current_adp = adapter or adp
+        capacities = get_nodes_with_capacity(db)
+        if payload.node_id not in capacities:
+            raise HTTPException(status_code=404, detail=f"Node '{payload.node_id}' not found")
+
+        is_fenced = current_adp.is_fenced(payload.node_id)
+        if payload.failure == 1 and payload.auto_fence_on_failure and not is_fenced:
+            current_adp.fence_node(payload.node_id)
+            is_fenced = True
+
+        node_cap = capacities[payload.node_id]
+        drive_record = {
+            "serial_number": payload.serial_number or f"DRIVE_{payload.node_id}",
+            "date": payload.date or datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+            "smart_5_raw": payload.smart_5_raw,
+            "smart_9_raw": payload.smart_9_raw,
+            "smart_187_raw": payload.smart_187_raw,
+            "smart_194_raw": payload.smart_194_raw,
+            "smart_197_raw": payload.smart_197_raw,
+            "smart_198_raw": payload.smart_198_raw,
+        }
+        simulated_metrics = {
+            "latency_ms": payload.latency_ms,
+            "error_rate": payload.error_rate,
+            "load_metric": payload.load_metric,
+            "reachable": False if is_fenced else payload.reachable,
+            "capacity_free_bytes": int(node_cap.get("free_bytes", 0)),
+        }
+
+        result = emit_replayed_telemetry(
+            conn=db,
+            node_id=payload.node_id,
+            drive_record=drive_record,
+            config=current_cfg,
+            timestamp_utc=payload.timestamp_utc,
+            simulated_metrics=simulated_metrics,
+            is_fenced=is_fenced,
+        )
+        return TelemetryIngestResponse(
+            node_id=payload.node_id,
+            node_status=result["node_status"],
+            prediction=PredictionResponse(**result["prediction"]),
+            ring_buffer=memory_manager.ring_buffer.snapshot(payload.node_id),
+        )
+
+    # ------------------------------------------------------------------
+    # GET /metrics/memory  (L1/L2 memory architecture telemetry)
+    # ------------------------------------------------------------------
+    @application.get("/metrics/memory")
+    def get_memory_metrics() -> Dict[str, Any]:
+        return memory_manager.telemetry_summary()
 
     # ------------------------------------------------------------------
     # GET /experiments  (Phase 8)

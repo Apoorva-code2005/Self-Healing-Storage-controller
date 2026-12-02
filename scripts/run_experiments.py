@@ -45,11 +45,30 @@ from app.jobs.rereplication import (
     find_surviving_replicas,
 )
 from app.jobs.worker import process_next_job
+from app.memory_manager import memory_manager
 from app.services.priority import rank_objects
 from app.services.scenario_clock import ScenarioClock
 from app.storage.adapter import InMemoryStorageAdapter
 
 logger = logging.getLogger("self_healing_storage.experiments")
+
+
+def _set_node_status(
+    db: sqlite3.Connection,
+    node_id: str,
+    status: str,
+    risk_score: Optional[float] = None,
+) -> None:
+    """Writes a node state transition to SQLite (L3) and keeps the L1 cache coherent."""
+    if risk_score is None:
+        db.execute("UPDATE nodes SET status = ? WHERE node_id = ?", (status, node_id))
+        memory_manager.state_cache.invalidate_node(node_id)
+    else:
+        db.execute(
+            "UPDATE nodes SET status = ?, risk_score = ? WHERE node_id = ?",
+            (status, risk_score, node_id),
+        )
+        memory_manager.state_cache.set_node_state(node_id, status, risk_score)
 
 
 def make_test_db() -> sqlite3.Connection:
@@ -237,7 +256,7 @@ def run_single_experiment(
     if outcome == "missed_prediction":
         # Node hard-fails immediately at t=0 with zero warning
         adapter.fence_node(source_node)
-        db.execute("UPDATE nodes SET status = 'failed' WHERE node_id = ?", (source_node,))
+        _set_node_status(db, source_node, "failed")
         db.commit()
 
         # All modes degrade to reactive re-replication
@@ -262,7 +281,7 @@ def run_single_experiment(
 
     elif outcome == "false_alarm":
         # Risk crosses threshold, node degraded, but NEVER hard-fails
-        db.execute("UPDATE nodes SET status = 'degraded', risk_score = 0.85 WHERE node_id = ?", (source_node,))
+        _set_node_status(db, source_node, "degraded", 0.85)
         db.commit()
 
         if mode == "mode_a":
@@ -304,14 +323,14 @@ def run_single_experiment(
 
     elif outcome == "true_alarm":
         # Risk crosses threshold at t=0, node hard-fails at t=lead_time_s
-        db.execute("UPDATE nodes SET status = 'degraded', risk_score = 0.85 WHERE node_id = ?", (source_node,))
+        _set_node_status(db, source_node, "degraded", 0.85)
         db.commit()
 
         if mode == "mode_a":
             # Waits until hard failure at t=lead_time_s
             clock.advance(lead_time_s)
             adapter.fence_node(source_node)
-            db.execute("UPDATE nodes SET status = 'failed' WHERE node_id = ?", (source_node,))
+            _set_node_status(db, source_node, "failed")
             db.commit()
 
             for obj in source_items:
@@ -371,7 +390,7 @@ def run_single_experiment(
                 if clock.current_time_s >= lead_time_s and not node_fenced:
                     node_fenced = True
                     adapter.fence_node(source_node)
-                    db.execute("UPDATE nodes SET status = 'failed' WHERE node_id = ?", (source_node,))
+                    _set_node_status(db, source_node, "failed")
                     db.commit()
                     # Fallback active/queued jobs for failed node
                     fallback_evacuation_jobs(db, adapter, source_node, clock, config)
@@ -384,7 +403,7 @@ def run_single_experiment(
                 if clock.current_time_s >= lead_time_s and not node_fenced:
                     node_fenced = True
                     adapter.fence_node(source_node)
-                    db.execute("UPDATE nodes SET status = 'failed' WHERE node_id = ?", (source_node,))
+                    _set_node_status(db, source_node, "failed")
                     db.commit()
                     fallback_evacuation_jobs(db, adapter, source_node, clock, config)
 

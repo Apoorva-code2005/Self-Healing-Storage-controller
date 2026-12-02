@@ -27,6 +27,7 @@ from app.db.repository import (
     get_nodes_with_capacity,
     get_object,
 )
+from app.memory_manager import memory_manager
 from app.services.placement import select_destinations
 from app.services.priority import count_healthy_verified_replicas
 from app.services.scenario_clock import ScenarioClock
@@ -130,6 +131,10 @@ def process_evacuation(
 
     # ------------------------------------------------------------------ 1. Lease
     now = _now_iso(clock)
+    # L1 fast-path mutual exclusion; SQLite lease below remains authoritative
+    if not memory_manager.state_cache.acquire_lease(object_id, job_id, owner="evacuation-worker"):
+        log.info("Job %s: L1 lease busy for object %s", job_id, object_id)
+        return "lease_busy"
     acquired = acquire_lease(
         db,
         object_id=object_id,
@@ -139,6 +144,7 @@ def process_evacuation(
         ttl_s=policy.lease_ttl_s,
     )
     if not acquired:
+        memory_manager.state_cache.release_lease(object_id, job_id)
         log.info("Job %s: lease busy for object %s", job_id, object_id)
         return "lease_busy"
 
@@ -146,6 +152,7 @@ def process_evacuation(
         return _run_job(job, db, adapter, clock, config, source_node_id, object_id)
     finally:
         release_lease(db, object_id, job_id)
+        memory_manager.state_cache.release_lease(object_id, job_id)
 
 
 def _run_job(
@@ -229,7 +236,10 @@ def _run_job(
 
     for attempt in range(MAX_RETRIES + 1):
         try:
-            bytes_copied = adapter.copy_object(source_node_id, target_node_id, key)
+            bytes_copied = adapter.copy_object(
+                source_node_id, target_node_id, key,
+                buffer_pool=memory_manager.buffer_pool,
+            )
             # Advance clock for simulated transfer time
             duration_s = bytes_copied / max(policy.bandwidth_bytes_per_s, 1)
             clock.advance(duration_s)
