@@ -25,7 +25,7 @@ def get_default_db_path(explicit_path: Optional[str | Path] = None) -> str:
     return str(data_dir / "metadata.db")
 
 
-def create_connection(db_path: Optional[str | Path] = None) -> sqlite3.Connection:
+def create_connection(db_path: Optional[str | Path] = None, new_store: bool = True) -> sqlite3.Connection:
     """Creates a configured SQLite connection with WAL mode and busy timeout per PRD 7.5."""
     path_str = get_default_db_path(db_path)
     conn = sqlite3.connect(path_str, timeout=10.0, check_same_thread=False)
@@ -41,7 +41,9 @@ def create_connection(db_path: Optional[str | Path] = None) -> sqlite3.Connectio
 
     # L1 node-state cache and in-process leases mirror *this* durable store;
     # a newly opened L3 handle must start with a cold L1 cache.
-    from app.memory_manager import memory_manager
-    memory_manager.on_new_durable_store()
+    # (new_store=False: just another handle on a store that is already open, so the cache stays.)
+    if new_store:
+        from app.memory_manager import memory_manager
+        memory_manager.on_new_durable_store()
 
     return conn

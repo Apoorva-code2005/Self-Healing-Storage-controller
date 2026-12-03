@@ -72,41 +72,47 @@ h2{font-weight:800!important}
 [data-testid="stColumn"]:nth-child(3n+1) [data-testid="stMetric"]{background:#f0ecff}
 [data-testid="stColumn"]:nth-child(3n+2) [data-testid="stMetric"]{background:#ffeaf2}
 [data-testid="stColumn"]:nth-child(3n+3) [data-testid="stMetric"]{background:#e6f4fc}
-[data-testid="stMetricValue"]{font-family:"Bricolage Grotesque",sans-serif;font-weight:800;font-size:2.05rem}
+[data-testid="stMetricValue"]{font-family:"Bricolage Grotesque",sans-serif;font-weight:800;font-size:clamp(1.3rem,2.1vw,2.05rem)}
 [data-testid="stMetricLabel"] p{font-weight:600;color:var(--muted)}
+/* narrow windows: tiles move to a new row and their text wraps, instead of being cut off with "..." */
+[data-testid="stHorizontalBlock"]:has([data-testid="stMetric"]){flex-wrap:wrap}
+[data-testid="stHorizontalBlock"]:has([data-testid="stMetric"])>[data-testid="stColumn"]{min-width:150px}
+[data-testid="stMetric"] *{white-space:normal!important;overflow:visible!important;text-overflow:clip!important}
 /* tactile buttons */
 .stButton button{border:1.5px solid var(--ink);border-radius:12px;font-weight:600;background:#fff;color:var(--ink);box-shadow:0 3px 0 var(--ink);transition:transform .08s,box-shadow .08s}
 .stButton button:hover{transform:translateY(-1px);box-shadow:0 4px 0 var(--ink);border-color:var(--ink);color:var(--ink)}
 .stButton button:active{transform:translateY(2px);box-shadow:0 1px 0 var(--ink)}
 .stButton button[data-testid="stBaseButton-primary"]{background:var(--ink);color:#fff}
 .stButton button[data-testid="stBaseButton-primary"]:hover{color:#fff;background:#2a2c72}
-/* hero */
-.hero{position:relative;overflow:hidden;border-radius:24px;padding:26px 32px 24px;margin:0 0 1rem;background:var(--ink);color:#f4f1ff;box-shadow:0 8px 0 -3px #d9cfbb}
-.hero-copy{position:relative;z-index:1;max-width:46%}
-.hero-eyebrow{font:600 .74rem/1 "JetBrains Mono",monospace;letter-spacing:.16em;text-transform:uppercase;color:#a9a6d9}
-.hero-title{font-family:"Bricolage Grotesque",sans-serif;font-weight:800;font-size:2.65rem;line-height:1.02;margin:.55rem 0 .65rem;color:#fff}
+/* header */
+.hero{border-radius:18px;padding:16px 22px;margin:0 0 .6rem;background:var(--ink);color:#f4f1ff}
+.hero-eyebrow{font:600 .7rem/1 "JetBrains Mono",monospace;letter-spacing:.16em;text-transform:uppercase;color:#a9a6d9}
+.hero-title{font-family:"Bricolage Grotesque",sans-serif;font-weight:800;font-size:1.7rem;line-height:1.15;margin:.4rem 0 .2rem;color:#fff}
 .hero-title em{font-style:normal;background:linear-gradient(90deg,#b7a8ff,#ff9cc6 55%,#7fd0f5);-webkit-background-clip:text;background-clip:text;color:transparent}
-.hero p{color:#d3d0ea;font-size:1rem;margin:0}
-.hero-map{position:absolute;right:8px;top:50%;transform:translateY(-50%);width:54%;max-width:780px}
-.hero-map text{font:600 11px "JetBrains Mono",monospace;fill:#cfcbe9}
-.chips{display:flex;gap:.45rem;flex-wrap:wrap;margin-top:1rem}
-.chip{background:#ffffff14;border:1px solid #ffffff2e;border-radius:999px;padding:.22rem .7rem;font-size:.84rem;color:#e9e6fb}
+.hero p{color:#d3d0ea;font-size:.92rem;margin:0}
+.chips{display:flex;gap:.45rem;flex-wrap:wrap;margin-top:.7rem}
+.chip{background:#ffffff14;border:1px solid #ffffff2e;border-radius:999px;padding:.18rem .7rem;font-size:.84rem;color:#e9e6fb}
 .chip b{color:#fff}
 .chip i{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;vertical-align:1px}
-@media (max-width:1100px){.hero-copy{max-width:100%}.hero-map{position:static;transform:none;width:100%;margin-top:.8rem}}
+/* second-level tabs (inside Details): quieter than the main ones */
+.stTabs .stTabs [data-testid="stTab"]{border-color:transparent;background:transparent;box-shadow:none}
+.stTabs .stTabs [data-testid="stTab"][aria-selected="true"]{background:#ece4d3;border-color:var(--line);box-shadow:none}
+.stTabs .stTabs [data-testid="stTab"][aria-selected="true"] *{color:var(--ink)!important}
 /* step headers */
 .step{display:flex;align-items:center;gap:10px;font-family:"Bricolage Grotesque",sans-serif;font-weight:800;font-size:1.15rem;margin:0 0 .35rem}
 .step span{display:inline-grid;place-items:center;width:30px;height:30px;border-radius:50%;border:4px solid var(--c);background:#fff;color:var(--ink);font-size:.95rem}
 .why{color:var(--muted);font-size:.86rem;margin:.1rem 0 .5rem}
-/* stations (node cards) */
-.rack-head{display:flex;align-items:center;gap:8px;margin:0 0 8px;font-size:.84rem;color:var(--muted)}
-.rack-tag{border:2px solid var(--rack);background:color-mix(in srgb,var(--rack) 14%,#fff);color:var(--ink);font:800 .95rem "Bricolage Grotesque",sans-serif;padding:2px 12px;border-radius:999px}
-.stn{position:relative;background:#fff;border:1.5px solid var(--line);border-left:7px solid var(--rack);border-radius:14px;padding:9px 11px 8px;margin-bottom:9px;font-size:.84rem;line-height:1.4;box-shadow:0 2px 0 var(--line)}
-.stn-top{display:flex;align-items:center;gap:8px;margin-bottom:6px}
-.stn-dot{display:inline-grid;place-items:center;width:27px;height:27px;border-radius:50%;border:4px solid var(--rack);background:#fff;font:700 .7rem/1 "JetBrains Mono",monospace;color:var(--ink)}
-.stn-name{font:700 1rem "Bricolage Grotesque",sans-serif}
+/* cluster map: one row of node cards per rack */
+.rack-head{display:flex;align-items:center;gap:8px;margin:0 0 6px;font-size:.84rem;color:var(--muted)}
+.rack-tag{border:2px solid var(--rack);background:color-mix(in srgb,var(--rack) 14%,#fff);color:var(--ink);font:800 .9rem "Bricolage Grotesque",sans-serif;padding:1px 11px;border-radius:999px}
+.rack-grid{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:8px;margin-bottom:12px}
+@media (max-width:1100px){.rack-grid{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media (max-width:640px){.rack-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.stn{background:#fff;border:1.5px solid var(--line);border-left:6px solid var(--rack);border-radius:12px;padding:8px 10px;font-size:.8rem;line-height:1.4;box-shadow:0 2px 0 var(--line)}
+.stn-top{display:flex;align-items:center;flex-wrap:wrap;gap:4px 8px;margin-bottom:6px}
+.stn-name{font:700 .98rem "Bricolage Grotesque",sans-serif}
 .pill{margin-left:auto;border:1.5px solid;border-radius:999px;padding:1px 9px;font-size:.74rem;font-weight:700;white-space:nowrap}
-.stn-bar{height:8px;border-radius:999px;background:#f1ebdf;overflow:hidden;margin:2px 0 6px}
+.stn-bar{height:6px;border-radius:999px;background:#f1ebdf;overflow:hidden;margin:2px 0 6px}
 .stn-bar>div{height:100%;border-radius:999px;background:var(--rack)}
 .stn-meta{color:var(--muted)}
 .stn-meta b{color:var(--ink)}
@@ -166,33 +172,8 @@ def _safe(fn, *args, **kwargs):
 
 
 # ---------------------------------------------------------------------------
-# Hero: title + a live metro map of the cluster (controller hub, one line per rack)
+# Header: title and cluster-wide status chips
 # ---------------------------------------------------------------------------
-
-def _hero_map(cluster: Optional[Dict[str, Any]]) -> str:
-    racks = (cluster or {}).get("racks") or ["rack-A", "rack-B", "rack-C"]
-    nodes = (cluster or {}).get("nodes") or []
-    hub_x, hub_y, top, gap = 64, 112, 34, 78
-    parts = []
-    for r, rack in enumerate(racks):
-        y = top + r * gap
-        color = RACK_COLORS[r % len(RACK_COLORS)]
-        bend = hub_x + abs(y - hub_y)  # 45-degree branch off the hub, like a metro map
-        parts.append(f'<path d="M{hub_x} {hub_y} L{bend} {y} H700" stroke="{color}" stroke-width="9" '
-                     f'fill="none" stroke-linecap="round" stroke-linejoin="round"/>')
-        parts.append(f'<text x="712" y="{y + 4}">{html.escape(rack.split("-")[-1].upper())}</text>')
-        members = sorted((n for n in nodes if n["rack"] == rack), key=lambda n: _num(n["node_id"]))
-        for k, n in enumerate(members):
-            x = 240 + k * 108
-            dot, _, label, *_ = _status(n["status"])
-            fill = "#ffffff" if n["status"] == "healthy" else dot
-            parts.append(f'<circle cx="{x}" cy="{y}" r="11" fill="{fill}" stroke="{color}" stroke-width="5">'
-                         f'<title>{html.escape(n["node_id"])}: {html.escape(label)}</title></circle>')
-            parts.append(f'<text x="{x}" y="{y - 18}" text-anchor="middle">{_num(n["node_id"])}</text>')
-    parts.append(f'<circle cx="{hub_x}" cy="{hub_y}" r="24" fill="#fff" stroke="#f4f1ff" stroke-width="3"/>'
-                 f'<text x="{hub_x}" y="{hub_y + 4}" text-anchor="middle" style="fill:{INK};font-size:10px">CTRL</text>')
-    return f'<svg class="hero-map" viewBox="0 0 740 224" role="img" aria-label="Cluster map">{"".join(parts)}</svg>'
-
 
 def render_hero(client: ControllerClient) -> None:
     try:
@@ -219,13 +200,11 @@ def render_hero(client: ControllerClient) -> None:
     else:
         chips.append(f'<span class="chip"><i style="background:{CRITICAL}"></i>controller offline</span>')
     st.markdown(
-        '<div class="hero"><div class="hero-copy">'
-        '<div class="hero-eyebrow">Cloud Computing EL · self-healing storage</div>'
-        '<div class="hero-title">Break a node.<br><em>Watch the cluster heal itself.</em></div>'
-        '<p>15 storage nodes on 3 racks keep two or three copies of every file. When one gets sick, the controller '
-        'works out where each file should go, ships it across in checksummed chunks, then isolates, cuts off or '
-        'repairs the bad node.</p>'
-        f'<div class="chips">{"".join(chips)}</div></div>{_hero_map(cluster)}</div>',
+        '<div class="hero">'
+        '<div class="hero-eyebrow">Self-healing storage</div>'
+        '<div class="hero-title">Break a node. <em>Watch the cluster heal itself.</em></div>'
+        '<p>15 storage nodes on 3 racks keep two or three copies of every file.</p>'
+        f'<div class="chips">{"".join(chips)}</div></div>',
         unsafe_allow_html=True,
     )
 
@@ -246,10 +225,10 @@ def _node_card(n: Dict[str, Any], rack_color: str) -> str:
     busy = " stn-busy" if n["active_jobs"] else ""
     return (
         f'<div class="stn{busy}" style="--rack:{rack_color}">'
-        f'<div class="stn-top"><span class="stn-dot">{_num(n["node_id"]):02d}</span>'
+        f'<div class="stn-top">'
         f'<span class="stn-name">{html.escape(n["node_id"])}</span>{_pill(n["status"])}</div>'
         f'<div class="stn-bar" title="{pct:.1f}% of its quota used"><div style="width:{pct:.1f}%"></div></div>'
-        f'<div class="stn-meta"><b>{_mib(n["used_bytes"])}</b> of {_mib(cap)} · {n["replica_count"]} copies</div>'
+        f'<div class="stn-meta"><b>{_mib(n["used_bytes"])}</b> · {n["replica_count"]} copies</div>'
         f'<div class="stn-meta">risk {n["risk_score"]:.2f} · {lat}</div>'
         + (f'<div class="stn-meta"><b>{" · ".join(extra)}</b></div>' if extra else "")
         + "</div>"
@@ -257,16 +236,16 @@ def _node_card(n: Dict[str, Any], rack_color: str) -> str:
 
 
 def _render_rack_map(cluster: Dict[str, Any]) -> None:
-    racks = cluster["racks"] or ["(no rack)"]
-    cols = st.columns(len(racks))
-    for col, rack in zip(cols, racks):
-        with col:
-            nodes = [n for n in cluster["nodes"] if (n["rack"] or "(no rack)") == rack]
-            color = _rack_color(cluster, rack)
-            used = sum(n["used_bytes"] for n in nodes)
-            st.markdown(f'<div class="rack-head" style="--rack:{color}"><span class="rack-tag">'
-                        f'{html.escape(rack.replace("-", " ").title())}</span>{len(nodes)} nodes · {_mib(used)}</div>'
-                        + "".join(_node_card(n, color) for n in nodes), unsafe_allow_html=True)
+    parts = []
+    for rack in cluster["racks"] or ["(no rack)"]:
+        nodes = sorted((n for n in cluster["nodes"] if (n["rack"] or "(no rack)") == rack),
+                       key=lambda n: _num(n["node_id"]))
+        color = _rack_color(cluster, rack)
+        used = sum(n["used_bytes"] for n in nodes)
+        parts.append(f'<div class="rack-head" style="--rack:{color}"><span class="rack-tag">'
+                     f'{html.escape(rack.replace("-", " ").title())}</span>{len(nodes)} nodes · {_mib(used)}</div>'
+                     f'<div class="rack-grid">{"".join(_node_card(n, color) for n in nodes)}</div>')
+    st.markdown("".join(parts), unsafe_allow_html=True)
 
 
 def _positions(cluster: Dict[str, Any]) -> Dict[str, tuple]:
@@ -378,30 +357,19 @@ def _render_live_panel(client: ControllerClient) -> None:
     live = _safe(client.get_transfers_live)
     if not cluster or live is None:
         return
-    nodes = cluster["nodes"]
-    objs = cluster["objects"]
     agg = live["aggregate"]
-    k = st.columns(6)
-    k[0].metric("Nodes healthy", f"{sum(n['status'] == 'healthy' for n in nodes)} / {len(nodes)}")
-    k[1].metric("Files safe", objs.get("ok", {}).get("count", 0))
-    k[2].metric("Files at risk", objs.get("at_risk", {}).get("count", 0))
-    k[3].metric("Files lost", objs.get("lost", {}).get("count", 0))
-    k[4].metric("Moving right now", len(live["active"]))
-    k[5].metric("Data moved so far", _mib(agg["bytes_moved"]))
+    tc = cluster["transfer_config"]
 
-    left, right = st.columns([3, 2])
-    with left:
-        st.markdown("#### The cluster, rack by rack")
-        st.caption("Coloured edge = rack · bar = how full the node is · a pulsing card is sending or receiving data")
-        _render_rack_map(cluster)
-    with right:
-        st.markdown("#### Files on the move")
-        st.caption("Each dark dot is a file travelling between nodes; the number is how far it has got")
-        st.plotly_chart(_transfer_graph(cluster, live), key="live_graph")
+    st.markdown("#### The cluster, rack by rack")
+    st.caption("Coloured edge = rack · bar = how full the node is · a pulsing card is sending or receiving data")
+    _render_rack_map(cluster)
 
     st.markdown("#### Transfers in flight")
-    if not live["active"]:
-        st.caption("Nothing moving right now.")
+    st.caption(
+        f"{len(live['active'])} moving now · {_mib(agg['bytes_moved'])} moved so far · links are slowed to "
+        f"{_kibps(tc.get('intra_rack_bandwidth_bps'))} inside a rack and "
+        f"{_kibps(tc.get('inter_rack_bandwidth_bps'))} between racks, so you can watch files move"
+    )
     for t in live["active"]:
         size = t.get("size_bytes") or 1
         frac = min(1.0, (t.get("bytes_raw") or 0) / size)
@@ -412,6 +380,10 @@ def _render_live_panel(client: ControllerClient) -> None:
             f"RAM in use {format_bytes(t.get('queue_bytes', 0))} (peak {format_bytes(t.get('peak_buffer_bytes', 0))})"
             + (f" · {t['retransmits']} resent" if t.get("retransmits") else "")
         ))
+
+    if st.toggle("Show transfer map", key="show_transfer_map",
+                 help="Each dark dot is a file travelling between nodes; the number is how far it has got"):
+        st.plotly_chart(_transfer_graph(cluster, live), key="live_graph")
 
     c1, c2 = st.columns([3, 2])
     with c1:
@@ -446,81 +418,96 @@ def _step(n: int, text: str, color: str) -> None:
     st.markdown(f'<div class="step" style="--c:{color}"><span>{n}</span>{html.escape(text)}</div>', unsafe_allow_html=True)
 
 
+# A click only records what was asked (a callback in a self-refreshing block must not draw anything).
+# The block carries it out before reading the cluster, so it shows the state the action produced.
+def _queue(action, *args) -> None:
+    st.session_state["demo_action"] = (action, args)
+
+
+def _damage(client: ControllerClient, node: str, kind: str) -> None:
+    if _safe(client.damage_node, node, kind, 3):
+        st.toast(f"{node}: {kind} injected")
+
+
+def _scrub(client: ControllerClient, node: str) -> None:
+    r = _safe(client.scrub_node, node)
+    if r:
+        st.toast(f"Checked {r['checked']} copies, {len(r['corrupt'])} corrupt")
+
+
+def _cure(client: ControllerClient, node: str, action: str) -> None:
+    r = _safe(client.node_action, node, action)
+    if r:
+        n_jobs = len(r.get("jobs", []))
+        st.toast(f"{node}: {action} → {n_jobs} job(s)" if action != "rejoin" else f"{node} rejoined")
+
+
+def _render_steps(client: ControllerClient) -> None:
+    queued = st.session_state.pop("demo_action", None)
+    if queued:
+        queued[0](*queued[1])
+    cluster = _safe(client.get_cluster)
+    if not cluster:
+        return
+    if not sum(v.get("count", 0) for v in cluster["objects"].values()):
+        st.warning("No files are stored yet, so damaging a node will move nothing. Press **Seed files** first.",
+                   icon=":material/upload_file:")
+    node_ids = [n["node_id"] for n in cluster["nodes"]]
+    s1, s2, s3 = st.columns([1, 1.5, 1.9])
+    with s1.container(border=True, height="stretch"):
+        _step(1, "Pick a node", RACK_COLORS[0])
+        node = st.selectbox("Node", node_ids, index=node_ids.index("node-7") if "node-7" in node_ids else 0,
+                            key="demo_node", label_visibility="collapsed")
+        info = next(n for n in cluster["nodes"] if n["node_id"] == node)
+        st.markdown(f'It lives on <b>{html.escape(info["rack"] or "-")}</b> and is {_pill(info["status"])}',
+                    unsafe_allow_html=True)
+    with s2.container(border=True, height="stretch"):
+        _step(2, "Hurt it", RACK_COLORS[1])
+        d = st.container(horizontal=True)
+        d.button("Slow disk", icon=":material/speed:", on_click=_queue, args=(_damage, client, node, "degrade"),
+                 help="180 ms I/O latency and 12% read errors: the risk predictor flags it")
+        d.button("Corrupt", icon=":material/coronavirus:", on_click=_queue, args=(_damage, client, node, "corrupt"),
+                 help="Silently flip bytes in 3 stored files: the scrubber finds them")
+        d.button("Crash", icon=":material/power_off:", on_click=_queue, args=(_damage, client, node, "crash"),
+                 help="The node stops answering")
+        d.button("Scrub now", icon=":material/fact_check:", on_click=_queue, args=(_scrub, client, node),
+                 help="Re-hash every copy on this node against its SHA-256")
+    with s3.container(border=True, height="stretch"):
+        _step(3, "Choose the cure", RACK_COLORS[2])
+        rec = info["recommendation"]
+        st.markdown(f"The controller suggests: **{ACTION_LABEL.get(rec['action'], rec['action'])}**")
+        st.markdown(f'<div class="why">{html.escape(rec["why"])}</div>', unsafe_allow_html=True)
+        a = st.container(horizontal=True)
+        for act in ("isolate", "cutoff", "repair", "rejoin"):
+            a.button(ACTION_LABEL[act], icon=ACTION_ICON[act], key=f"act_{act}", on_click=_queue,
+                     args=(_cure, client, node, act), type="primary" if rec["action"] == act else "secondary")
+
+
 def render_live_demo(client: ControllerClient) -> None:
     cluster = _safe(client.get_cluster)
     if not cluster:
         return
 
-    top = st.columns([3.2, 1, 1, 1, 1.1])
-    tc = cluster["transfer_config"]
-    top[0].markdown(
-        f"Links are slowed to **{_kibps(tc.get('intra_rack_bandwidth_bps'))}** inside a rack and "
-        f"**{_kibps(tc.get('inter_rack_bandwidth_bps'))}** between racks, so you can watch files move."
-    )
-    if top[1].button("Reset", icon=":material/restart_alt:", help="Empty every node, clear metadata, heal all damage",
-                     width="stretch"):
+    bar = st.container(horizontal=True, vertical_alignment="center")
+    if bar.button("Reset", icon=":material/restart_alt:", help="Empty every node, clear metadata, heal all damage"):
         if _safe(client.demo_reset):
             st.toast("Cluster reset")
-    if top[2].button("Seed files", icon=":material/upload_file:", width="stretch",
-                     help="Upload 48 mixed files (text + binary), 2-3 copies each, on different racks"):
+    if bar.button("Seed files", icon=":material/upload_file:",
+                  help="Upload 48 mixed files (text + binary), 2-3 copies each, on different racks"):
         with st.spinner("Uploading and replicating…"):
             r = _safe(client.demo_seed)
         if r:
             st.toast(f"Stored {r['stored']} files ({_mib(r['bytes'])} before replication)")
-    auto = top[3].toggle("Auto-heal", value=cluster["auto_heal"],
-                         help="Let the controller apply the recommended cure by itself")
+    auto = bar.toggle("Auto-heal", value=cluster["auto_heal"],
+                      help="Let the controller apply the recommended cure by itself")
     if auto != cluster["auto_heal"]:
         _safe(client.set_autoheal, auto)
-    live_on = top[4].toggle("Live (1 s)", value=True, help="Refresh the panel below every second")
+    live_on = bar.toggle("Live (1 s)", value=True, help="Refresh the panel below every second")
 
-    node_ids = [n["node_id"] for n in cluster["nodes"]]
-    s1, s2, s3 = st.columns([1, 1.45, 2.1])
-    with s1.container(border=True):
-        _step(1, "Pick a node", RACK_COLORS[0])
-        node = st.selectbox("Node", node_ids, index=node_ids.index("node-7") if "node-7" in node_ids else 0,
-                            label_visibility="collapsed")
-        info = next(n for n in cluster["nodes"] if n["node_id"] == node)
-        st.markdown(f'It lives on <b>{html.escape(info["rack"] or "-")}</b> and is {_pill(info["status"])}',
-                    unsafe_allow_html=True)
-    with s2.container(border=True):
-        _step(2, "Hurt it", RACK_COLORS[1])
-        d = st.columns(3)
-        dmg = None
-        if d[0].button("Slow disk", icon=":material/speed:", width="stretch",
-                       help="180 ms I/O latency and 12% read errors: the risk predictor flags it"):
-            dmg = "degrade"
-        if d[1].button("Corrupt", icon=":material/coronavirus:", width="stretch",
-                       help="Silently flip bytes in 3 stored files: the scrubber finds them"):
-            dmg = "corrupt"
-        if d[2].button("Crash", icon=":material/power_off:", width="stretch", help="The node stops answering"):
-            dmg = "crash"
-        if dmg and _safe(client.damage_node, node, dmg, 3):
-            st.toast(f"{node}: {dmg} injected")
-        if st.button("Scrub now", icon=":material/fact_check:", help="Re-hash every copy on this node against its SHA-256"):
-            r = _safe(client.scrub_node, node)
-            if r:
-                st.toast(f"Checked {r['checked']} copies, {len(r['corrupt'])} corrupt")
-        if cluster["backend"] == "s3":
-            st.caption(f"Or crash it for real: `docker stop {node}`, and later `docker start {node}`")
-    with s3.container(border=True):
-        _step(3, "Choose the cure", RACK_COLORS[2])
-        rec = info["recommendation"]
-        st.markdown(f"The controller suggests: **{ACTION_LABEL.get(rec['action'], rec['action'])}**")
-        st.markdown(f'<div class="why">{html.escape(rec["why"])}</div>', unsafe_allow_html=True)
-        a = st.columns(4)
-        chosen = None
-        for col, act in zip(a, ("isolate", "cutoff", "repair", "rejoin")):
-            if col.button(ACTION_LABEL[act], icon=ACTION_ICON[act], key=f"act_{act}", width="stretch",
-                          type="primary" if rec["action"] == act else "secondary"):
-                chosen = act
-        if chosen:
-            r = _safe(client.node_action, node, chosen)
-            if r:
-                n_jobs = len(r.get("jobs", []))
-                st.toast(f"{node}: {chosen} → {n_jobs} job(s)" if chosen != "rejoin" else f"{node} rejoined")
-
-    panel = st.fragment(run_every=1.0 if live_on else None)(_render_live_panel)
-    panel(client)
+    # Both blocks redraw themselves while live, so a state the monitor notices late still shows up.
+    # With live off they run with the whole page, so a click refreshes everything.
+    for block in (_render_steps, _render_live_panel):
+        (st.fragment(run_every=1.0)(block) if live_on else block)(client)
 
 
 # ---------------------------------------------------------------------------
@@ -699,7 +686,7 @@ def render_transfer_memory(client: ControllerClient) -> None:
     rec = _safe(client.get_recovery_status, limit=200)
     jobs = [j for j in (rec or {}).get("jobs", []) if j.get("throughput_bps")]
     if not jobs:
-        st.info("No finished transfers yet: run the Live Demo.")
+        st.info("No finished transfers yet: break a node on the Demo tab.")
         return
     df = pd.DataFrame([{
         "object": j.get("object_name") or j["object_id"][:8], "link": j.get("link_type") or "flat",

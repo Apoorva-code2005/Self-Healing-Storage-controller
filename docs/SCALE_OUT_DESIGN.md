@@ -53,7 +53,7 @@ The worker runs jobs one at a time in the same order, so prediction and reality 
 
 **Measured result:** crashing node-7 and cutting it off produced 7 re-replications, and **7/7 landed on the predicted node**. Isolating node-3 also gave 7/7. The test `test_predicted_destinations_match_actual` repeats this on a 60-object cluster for both cases.
 
-**What-if matrix** (`GET /what-if`, Failure Prediction tab): the planner runs for every node as if it died now. It reports the bytes that would move, the estimated recovery time, and any objects that would be lost. With copies on 2+ racks, no single node failure loses data.
+**What-if matrix** (`GET /what-if`, Prediction tab): the planner runs for every node as if it died now. It reports the bytes that would move, the estimated recovery time, and any objects that would be lost. With copies on 2+ racks, no single node failure loses data.
 
 **Recovery-time estimate:** `latency + (size + chunks × 54 B) / link bandwidth + chunks × source read delay`. It assumes no compression (the worst case). For node-7 the estimate was 16.1 s; the actual time was about 11.6 s because text compressed. The planner also reports a parallel estimate (one stream per destination, so the busiest destination sets the finish time): 3.9 s.
 
@@ -68,7 +68,7 @@ The worker runs jobs one at a time in the same order, so prediction and reality 
 * **Backpressure.** When the network is slower than the disk, the queue fills and the sender blocks. This is the same idea as a TCP window.
 * **Receiver spool.** The receiver writes into a `SpooledTemporaryFile` that stays in RAM up to 1 MiB, then spills to disk.
 * **Bound:** peak RAM ≤ 4 × (64 KiB + 54 B) + one frame + 1 MiB ≈ **1.3 MiB per transfer, whatever the file size.**
-* **Measured:** the Transfer & Memory tab plots peak buffer against object size. Peaks flatten at the bound. The test `test_transfer_bounded_memory_and_spill` checks a 3 MiB file through a 256 KiB spool.
+* **Measured:** the Transfers tab plots peak buffer against object size. Peaks flatten at the bound. The test `test_transfer_bounded_memory_and_spill` checks a 3 MiB file through a 256 KiB spool.
 * **Bug fixed:** the old S3 `copy_object` read the whole object into one `BytesIO`. It now goes through the same streaming engine.
 
 ### b) Storage capacity is accounted (`app/db/repository.py`)
@@ -184,7 +184,7 @@ To see a real frame, open the **Frame inspector** in the dashboard. It shows the
   3. When the last repair job's SHA-256 verifies, `maybe_finish_repair` re-admits the node by itself. No data left the node.
   * Measured: node-11 had 3 corrupted files; the scrub found exactly those 3, they were re-fetched in place, and the node returned to healthy.
 
-### Auto-heal (optional, a toggle on the Live Demo tab)
+### Auto-heal (optional, a toggle on the Demo tab)
 When auto-heal is on, the monitor applies the recommendation by itself on each status change:
 * unreachable → cut off
 * corrupt copies → repair (or cut off if ≥50% of copies are corrupt)
@@ -196,16 +196,16 @@ When auto-heal is on, the monitor applies the recommendation by itself on each s
 
 ## 7. Live demo script (about 5 minutes)
 
-1. Start everything: `docker compose up -d --build`, then open `http://localhost:8501` (the **Live demo** tab).
+1. Start everything: `docker compose up -d --build`, then open `http://localhost:8501` (the **Demo** tab).
    Without Docker: `uvicorn app.main:app --port 8000` and `streamlit run dashboard/app.py`.
 2. Click **Reset**, then **Seed files**. 48 files are stored with 2–3 copies each, spread across the racks, about 6 MiB per node.
-3. Open **Where data goes**, pick node-7, and show where its data *will* go: the flow diagram, the capacity before/after, and the what-if matrix.
-4. Back on **Live demo**, crash node-7 for real in a terminal: `docker stop node-7` (or press **Crash**). Within a few seconds its station turns red in the header map, the card says **Down**, and the suggested cure becomes **Cut off**.
-5. Press **Cut off**. Watch the dots travel on the rack map and the progress bars fill. Point out the speed, the time to first byte and the RAM in use, then the *Did the prediction come true?* table filling with ✓.
+3. Open **Prediction**, pick node-7, and show where its data *will* go: the flow diagram, the capacity before/after, and the what-if matrix.
+4. Back on **Demo**, crash node-7 for real in a terminal: `docker stop node-7` (or press **Crash**). Within a few seconds its card in the cluster view says **Down**, and the suggested cure becomes **Cut off**.
+5. Press **Cut off**. Watch the progress bars fill (switch on **Show transfer map** to see the files travel as dots). Point out the speed, the time to first byte and the RAM in use, then the *Did the prediction come true?* table filling with ✓.
 6. `docker start node-7`, then press **Rejoin**. Node-7 is wiped (re-imaged) and comes back empty.
 7. Repeat on node-3 with **Slow disk** → **Isolate**. The transfers are visibly slower and some chunks are resent. When they finish, press **Rejoin**: the node is scrubbed and its surplus copies trimmed.
 8. Repeat on node-11 with **Corrupt** → **Scrub now** → **Repair**. Three files are fetched again into the same node, and it turns healthy again by itself.
-9. Open **Transfers & memory**: the frame inspector (intermediate form), speed against link speed, and peak RAM against file size (bounded).
+9. Open **Transfers**: the frame inspector (intermediate form), speed against link speed, and peak RAM against file size (bounded).
 
 ---
 
@@ -238,7 +238,7 @@ When auto-heal is on, the monitor applies the recommendation by itself on each s
 | `app/jobs/evacuation.py`, `rereplication.py` | jobs that now use the transfer engine, with corrupt-source fallback |
 | `app/jobs/worker.py` | job worker and monitor, each in its own thread with its own DB connection |
 | `app/storage/adapter.py` | S3, in-memory and **local-disk** backends; streaming read/write; crash and corruption hooks |
-| `dashboard/scale_views.py` | Live Demo, Failure Prediction, Transfer & Memory and How-it-works tabs |
+| `dashboard/scale_views.py` | Demo, Prediction, Transfers and How-it-works tabs |
 | `tests/test_scale_out.py` | 18 tests covering every claim in this document |
 
 ## 10. Honest limits

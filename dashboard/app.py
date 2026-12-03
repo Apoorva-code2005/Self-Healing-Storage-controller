@@ -102,16 +102,18 @@ def render_node_overview(client: ControllerClient) -> None:
     total_nodes = len(nodes)
     healthy_cnt = sum(1 for n in nodes if n.get("status") == "healthy")
     degraded_cnt = sum(1 for n in nodes if n.get("status") == "degraded")
-    fenced_failed_cnt = sum(1 for n in nodes if n.get("status") in ("failed", "fenced"))
+    # Everything else (failed, fenced, cut off, isolated, repairing), so the tiles always add up to the total
+    out_cnt = total_nodes - healthy_cnt - degraded_cnt
     total_vcap = sum(n.get("virtual_capacity_bytes", 0) for n in nodes)
     total_free = sum(n.get("free_bytes", 0) for n in nodes)
 
-    c1, c2, c3, c4, c5 = st.columns(5)
+    c1, c2, c3, c4, c5 = st.columns([1, 1, 1, 1, 1.5])  # the capacity figure is the longest
     c1.metric("Total Nodes", total_nodes)
     c2.metric("Healthy", healthy_cnt)
     c3.metric("Degraded", degraded_cnt)
-    c4.metric("Failed / Fenced", fenced_failed_cnt)
-    c5.metric("Total Free Capacity", format_bytes(total_free), f"of {format_bytes(total_vcap)}")
+    c4.metric("Out of service", out_cnt, help="Down, fenced, cut off, isolated or being repaired")
+    c5.metric("Total Free Capacity", format_bytes(total_free), f"of {format_bytes(total_vcap)}",
+              delta_color="off", delta_arrow="off")
 
     # Detailed table
     rows = []
@@ -119,14 +121,14 @@ def render_node_overview(client: ControllerClient) -> None:
         status_val = n.get("status", "unknown").upper()
         reachable = "✓ Reachable" if n.get("reachable") else "✕ Unreachable"
         if n.get("fenced"):
-            reachable += " (FENCED)"
+            reachable = "✕ Fenced"
         rows.append({
             "Node ID": n.get("node_id"),
             "Status": status_val,
             "Connectivity": reachable,
             "Risk Score": f"{float(n.get('risk_score', 0.0)):.2f} ({format_risk_level(n.get('risk_score'))})",
             "Latency (ms)": f"{float(n['latency_ms']):.1f}" if n.get("latency_ms") is not None else "n/a",
-            "Error Rate": f"{float(n.get('error', 0.0) if isinstance(n.get('error'), (int, float)) else 0.0):.3f}",
+            "Error Rate": f"{n['error_rate']:.3f}" if n.get("error_rate") is not None else "n/a",
             "Free Capacity": format_bytes(n.get("free_bytes")),
             "Virtual Quota": format_bytes(n.get("virtual_capacity_bytes")),
         })
@@ -193,7 +195,10 @@ def render_priority_ranked(client: ControllerClient) -> None:
         )
         items = prio_data.get("items", [])
     except Exception as exc:
-        st.error(f"Error fetching priority ranked objects: {exc}")
+        if filter_node.strip() and "404" in str(exc):
+            st.info(f"There is no node called '{filter_node.strip()}'. Try node-1 to node-15.")
+        else:
+            st.error(f"Error fetching priority ranked objects: {exc}")
         return
 
     st.write(f"Total Ranked Objects: **{prio_data.get('total', len(items))}**")
@@ -415,7 +420,7 @@ def render_realtime_dataset_stream(client: ControllerClient) -> None:
                     "SHA-256": (res.get("checksum_sha256") or "")[:16] + "...",
                 })
             st.success(f"Seeded {len(seeded_rows)} real workload files onto {seed_node}.")
-            st.dataframe(pd.DataFrame(seeded_rows), use_container_width=True)
+            st.dataframe(pd.DataFrame(seeded_rows), width="stretch")
         except Exception as exc:
             st.error(f"Workload seeding failed: {exc}")
 
@@ -464,7 +469,7 @@ def render_realtime_dataset_stream(client: ControllerClient) -> None:
 
     history = st.session_state.get("rt_stream_history", [])
     if history:
-        st.dataframe(pd.DataFrame(history), use_container_width=True)
+        st.dataframe(pd.DataFrame(history), width="stretch")
 
 
 def render_memory_architecture(client: ControllerClient) -> None:
@@ -528,7 +533,7 @@ def render_memory_architecture(client: ControllerClient) -> None:
             "Risk Δ (window)": f"{float(snap.get('risk_delta', 0.0)):+.3f}",
             "Last Sample": snap.get("latest_timestamp") or "",
         })
-    st.dataframe(pd.DataFrame(ring_rows), use_container_width=True)
+    st.dataframe(pd.DataFrame(ring_rows), width="stretch")
 
 
 def main() -> None:
@@ -537,39 +542,43 @@ def main() -> None:
     client, auto_refresh, interval_s = render_sidebar()
     st.fragment(run_every=3.0)(scale_views.render_hero)(client)
 
-    live, plan, xfer, tab1, tab2, tab3, tab4, tab5, mem, docs = st.tabs([
-        ":material/play_circle: Live demo",
-        ":material/alt_route: Where data goes",
-        ":material/swap_horiz: Transfers & memory",
-        ":material/dns: Nodes",
-        ":material/insights: Risk predictions",
-        ":material/sort: Rescue order",
-        ":material/sync: Recovery jobs",
-        ":material/tune: Scenarios",
-        ":material/memory: Memory tiers",
+    live, plan, xfer, details, docs = st.tabs([
+        ":material/play_circle: Demo",
+        ":material/alt_route: Prediction",
+        ":material/swap_horiz: Transfers",
+        ":material/list_alt: Details",
         ":material/menu_book: How it works",
     ])
 
     with live:
         scale_views.render_live_demo(client)
+    # Read-only views redraw themselves like the header does, so they never show older numbers than it.
+    # (Scenarios is left out: a redraw would wipe the results its buttons print.)
+    def refreshing(view) -> None:
+        st.fragment(run_every=3.0)(view)(client)
+
     with plan:
-        scale_views.render_failure_prediction(client)
+        refreshing(scale_views.render_failure_prediction)
     with xfer:
-        scale_views.render_transfer_memory(client)
+        refreshing(scale_views.render_transfer_memory)
     with docs:
         scale_views.render_how_it_works()
-    with tab1:
-        render_node_overview(client)
-    with tab2:
-        render_predictions(client)
-    with tab3:
-        render_priority_ranked(client)
-    with tab4:
-        render_recovery_status(client)
-    with tab5:
-        render_failure_injection_controller(client)
-    with mem:
-        render_memory_architecture(client)
+    with details:
+        nodes, risk, rescue, jobs, scenarios, mem = st.tabs(
+            ["Nodes", "Risk predictions", "Rescue order", "Recovery jobs", "Scenarios", "Memory tiers"]
+        )
+        with nodes:
+            refreshing(render_node_overview)
+        with risk:
+            refreshing(render_predictions)
+        with rescue:
+            refreshing(render_priority_ranked)
+        with jobs:
+            refreshing(render_recovery_status)
+        with scenarios:
+            render_failure_injection_controller(client)
+        with mem:
+            refreshing(render_memory_architecture)
 
     if auto_refresh:
         time.sleep(interval_s)

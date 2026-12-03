@@ -32,6 +32,7 @@ class NodeReachability(BaseModel):
     free_bytes: int = 0
     status: str = "healthy"
     risk_score: float = 0.0
+    error_rate: Optional[float] = None  # latest telemetry sample
 
 
 class StorageAdapter:

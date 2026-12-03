@@ -28,6 +28,7 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 
 from app.config import AppConfig, load_config
+from app.db.connection import get_default_db_path
 from app.db.repository import choose_placement_nodes, list_events, record_event
 from app.db import (
     choose_initial_placement,
@@ -88,7 +89,18 @@ def get_db_session() -> Generator[sqlite3.Connection, None, None]:
         _db_connection = create_connection()
         run_migrations(_db_connection)
         sync_nodes(_db_connection, app_config.nodes)
-    yield _db_connection
+    # Requests run in parallel threads, and one sqlite3 connection must not be used by two at once,
+    # so each request opens its own. An in-memory database only exists on the shared handle.
+    path = get_default_db_path()
+    if path == ":memory:":
+        yield _db_connection
+        return
+    conn = create_connection(path, new_store=False)
+    try:
+        yield conn
+        conn.commit()
+    finally:
+        conn.close()  # discards anything uncommitted if the request failed
 
 
 def get_adapter() -> StorageAdapter:
@@ -355,6 +367,11 @@ def create_app(
                 eff_status = db_status
                 eff_risk = db_risk
 
+            sample = db.execute(
+                "SELECT error_rate FROM telemetry WHERE node_id = ? ORDER BY timestamp_utc DESC LIMIT 1",
+                (r.node_id,),
+            ).fetchone()
+
             results.append(
                 NodeReachability(
                     node_id=r.node_id,
@@ -367,6 +384,7 @@ def create_app(
                     free_bytes=f_bytes,
                     status=eff_status,
                     risk_score=eff_risk,
+                    error_rate=sample[0] if sample else None,
                 )
             )
         return results
