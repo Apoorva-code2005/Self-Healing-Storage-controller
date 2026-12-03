@@ -2,11 +2,45 @@
 
 Implementation for the prototype self-healing storage system based on `docs/PRD.md`.
 
+## Scale-out: 15 nodes, 3 racks, live self-healing demo
+
+Full design and measured numbers: [docs/SCALE_OUT_DESIGN.md](docs/SCALE_OUT_DESIGN.md) (also the dashboard's *How it works* tab).
+
+- **15 nodes in 3 racks** (`config/default.yaml`); every upload writes 2 copies (3 for criticality 5) on **different racks**.
+- **Failure prediction**: `GET /plan/{node}` replays the worker's own placement rules, so the predicted destination is where the copy actually lands; `GET /what-if` covers every node.
+- **Transfer engine** (`app/services/transfer.py`): files move as 64 KiB **SHSF frames** (54-byte header, per-chunk zlib, per-chunk SHA-256), through a 4-frame window, into a spool that moves to disk above 1 MiB. Nothing is committed unless the whole-file SHA-256 matches. Rate, TTFB, retransmits and peak RAM are recorded on every job.
+- **Three remediations** (`app/services/remediation.py`), each with its own way back:
+
+| Action | What happens to the node | How it comes back (`POST /nodes/{id}/rejoin`) |
+|---|---|---|
+| **Isolate** (`/isolate`) | Kept readable; its data is copied out | Scrub, then delete the copies that now exist elsewhere |
+| **Cut off** (`/cutoff`) | Fenced; its copies are marked stale; data is rebuilt from the other copies | Wiped, except any last copy that still passes its SHA-256 check |
+| **Repair** (`/repair`) | Kept in place; bad copies are fetched again from peers | Comes back automatically once every repair job has been verified |
+
+**Live demo on Docker** (15 real MinIO/Silo storage containers + API + dashboard):
+```bash
+docker compose up -d --build          # then open http://localhost:8501
+docker stop node-7                    # a real crash: the controller notices within ~5 s
+docker start node-7                   # bring it back, then press "Rejoin" in the dashboard
+docker compose down                   # stop (add -v to delete all stored data)
+```
+In the dashboard: **Seed files**, pick a node, **Slow disk / Corrupt / Crash** it, then press the highlighted cure
+and watch the files move on the rack map. To show it to someone remotely (temporary link from your laptop) or put it
+on a cloud VM, see [docs/DEPLOY.md](docs/DEPLOY.md).
+
+Without Docker (one folder per node under `data/nodes/`, `STORAGE_BACKEND=local`):
+```bash
+uvicorn app.main:app --host 127.0.0.1 --port 8000
+streamlit run dashboard/app.py
+```
+
+---
+
 ## Features Implemented
 
 ### Phase 1: Foundation
 - **Repo Skeleton**: Structured according to PRD Section 20.
-- **Independent Storage Nodes**: Docker Compose configuration running 3 independent MinIO/Silo instances with dedicated volumes.
+- **Independent Storage Nodes**: Docker Compose configuration running independent MinIO/Silo instances (now 15, used when `STORAGE_BACKEND=s3`) with dedicated volumes.
 - **Storage Adapter**: `boto3` client wrapper with per-node connectivity verification and fencing controls (Section 7.1).
 - **FastAPI Controller**: `GET /health` and `GET /nodes`.
 - **Automated Tests**: Unit and integration tests for configuration and reachability.
@@ -49,7 +83,7 @@ cp .env.example .env
 ### 2. Start Storage Services (MinIO / Silo)
 *(Do not run via automated tools per instructions; run in terminal directly)*
 ```bash
-# Pull and start 3 independent storage nodes in background
+# Only for STORAGE_BACKEND=s3: start 15 independent storage nodes in background
 docker compose up -d
 
 # Check status of containers
@@ -60,6 +94,7 @@ MinIO S3 API Endpoints:
 - Node 1: `http://127.0.0.1:9001` (Console: `http://127.0.0.1:9091`)
 - Node 2: `http://127.0.0.1:9002` (Console: `http://127.0.0.1:9092`)
 - Node 3: `http://127.0.0.1:9003` (Console: `http://127.0.0.1:9093`)
+- ... Node N: `http://127.0.0.1:(9000+N)` (Console: `(9090+N)`), up to Node 15 on `:9015` / `:9105`
 
 Default Dev Credentials: `minioadmin` / `minioadmin`
 

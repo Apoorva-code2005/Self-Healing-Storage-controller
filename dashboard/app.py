@@ -5,6 +5,8 @@ Observability, Monitoring, and Failure Injection Control UI.
 """
 from __future__ import annotations
 
+import hmac
+import os
 from pathlib import Path
 import sys
 import time
@@ -18,20 +20,38 @@ if str(PROJECT_ROOT) not in sys.path:
 
 try:
     from dashboard.api_client import ControllerClient, format_bytes, format_risk_level
+    from dashboard import scale_views
 except ModuleNotFoundError:
     from api_client import ControllerClient, format_bytes, format_risk_level
+    import scale_views
 
 st.set_page_config(
-    page_title="Self-Healing Storage Controller",
-    page_icon="🛡️",
+    page_title="Self-healing storage · 15 nodes",
+    page_icon=":material/hub:",
     layout="wide",
-    initial_sidebar_state="expanded",
+    initial_sidebar_state="collapsed",
 )
 
 
+def require_password() -> None:
+    """Shared demo password, only when DASHBOARD_PASSWORD is set (do set it once the page is public)."""
+    expected = os.getenv("DASHBOARD_PASSWORD")
+    if not expected or st.session_state.get("authed"):
+        return
+    st.markdown("### This demo is password protected")
+    pw = st.text_input("Password", type="password")
+    if pw and hmac.compare_digest(pw.encode(), expected.encode()):
+        st.session_state["authed"] = True
+        st.rerun()
+    elif pw:
+        st.error("Wrong password")
+    st.stop()
+
+
 def render_sidebar() -> tuple[ControllerClient, bool, int]:
-    st.sidebar.title("🛡️ Controller Settings")
-    api_url = st.sidebar.text_input("Controller API Base URL", value="http://127.0.0.1:8000")
+    st.sidebar.title("Settings")
+    # A fixed address (Docker / server) is not editable, so visitors cannot aim the dashboard at other hosts
+    api_url = os.getenv("CONTROLLER_API_URL") or st.sidebar.text_input("Controller API address", value="http://127.0.0.1:8000")
     client = ControllerClient(base_url=api_url)
 
     # Health probe
@@ -44,7 +64,7 @@ def render_sidebar() -> tuple[ControllerClient, bool, int]:
         st.sidebar.error(f"Cannot reach controller: {exc}")
 
     st.sidebar.markdown("---")
-    st.sidebar.subheader("Auto-Refresh")
+    st.sidebar.subheader("Auto-refresh (older tabs)")
     auto_refresh = st.sidebar.toggle("Enable Auto-Refresh", value=False)
     interval_s = st.sidebar.slider("Refresh Interval (seconds)", min_value=1, max_value=30, value=3)
 
@@ -52,7 +72,7 @@ def render_sidebar() -> tuple[ControllerClient, bool, int]:
 
 
 def render_node_overview(client: ControllerClient) -> None:
-    st.header("🖥️ Node Health & Virtual Capacity Overview")
+    st.header("Node health and capacity")
     try:
         nodes = client.get_nodes()
     except Exception as exc:
@@ -82,7 +102,7 @@ def render_node_overview(client: ControllerClient) -> None:
     rows = []
     for n in nodes:
         status_val = n.get("status", "unknown").upper()
-        reachable = "✅ Reachable" if n.get("reachable") else "❌ Unreachable"
+        reachable = "✓ Reachable" if n.get("reachable") else "✕ Unreachable"
         if n.get("fenced"):
             reachable += " (FENCED)"
         rows.append({
@@ -90,16 +110,16 @@ def render_node_overview(client: ControllerClient) -> None:
             "Status": status_val,
             "Connectivity": reachable,
             "Risk Score": f"{float(n.get('risk_score', 0.0)):.2f} ({format_risk_level(n.get('risk_score'))})",
-            "Latency (ms)": f"{float(n.get('latency_ms', 0.0)):.1f}",
+            "Latency (ms)": f"{float(n['latency_ms']):.1f}" if n.get("latency_ms") is not None else "n/a",
             "Error Rate": f"{float(n.get('error', 0.0) if isinstance(n.get('error'), (int, float)) else 0.0):.3f}",
             "Free Capacity": format_bytes(n.get("free_bytes")),
             "Virtual Quota": format_bytes(n.get("virtual_capacity_bytes")),
         })
-    st.dataframe(pd.DataFrame(rows), use_container_width=True)
+    st.dataframe(pd.DataFrame(rows))
 
 
 def render_predictions(client: ControllerClient) -> None:
-    st.header("🔮 Risk Predictions & Score Breakdown")
+    st.header("Risk predictions, and why")
     try:
         preds = client.get_predictions(limit=25)
     except Exception as exc:
@@ -127,7 +147,7 @@ def render_predictions(client: ControllerClient) -> None:
         else:
             p_rows = []
             for p in preds:
-                flag = "⚠️ ANOMALY" if p.get("anomaly_flag") else "Normal"
+                flag = "! ANOMALY" if p.get("anomaly_flag") else "Normal"
                 p_rows.append({
                     "Node ID": p.get("node_id"),
                     "Risk Score": f"{float(p.get('risk_score', 0.0)):.2f}",
@@ -136,11 +156,11 @@ def render_predictions(client: ControllerClient) -> None:
                     "Explanation": p.get("explanation"),
                     "Timestamp": p.get("timestamp_utc"),
                 })
-            st.dataframe(pd.DataFrame(p_rows), use_container_width=True)
+            st.dataframe(pd.DataFrame(p_rows))
 
 
 def render_priority_ranked(client: ControllerClient) -> None:
-    st.header("📊 Priority-Ranked Objects")
+    st.header("Which files get rescued first")
     col_filters = st.columns(3)
     with col_filters[0]:
         filter_node = st.text_input("Filter by Node ID (optional)", value="")
@@ -180,11 +200,11 @@ def render_priority_ranked(client: ControllerClient) -> None:
             "Replicas": len(obj.get("replicas", [])),
             "Status": obj.get("status"),
         })
-    st.dataframe(pd.DataFrame(obj_rows), use_container_width=True)
+    st.dataframe(pd.DataFrame(obj_rows))
 
 
 def render_recovery_status(client: ControllerClient) -> None:
-    st.header("🔄 Migration & Recovery Status")
+    st.header("Recovery jobs")
     try:
         rec_data = client.get_recovery_status(limit=50)
     except Exception as exc:
@@ -198,7 +218,7 @@ def render_recovery_status(client: ControllerClient) -> None:
     # Lost objects alert
     if lost_objects:
         st.error(
-            f"🚨 **ALERT: {len(lost_objects)} Lost Objects Detected!** (Zero surviving replicas after hard failure): {', '.join(lost_objects)}"
+            f"**ALERT: {len(lost_objects)} Lost Objects Detected!** (Zero surviving replicas after hard failure): {', '.join(lost_objects)}"
         )
 
     # Job counts metrics
@@ -229,11 +249,11 @@ def render_recovery_status(client: ControllerClient) -> None:
             "Redundancy Status": j.get("redundancy_status"),
             "Error Message": j.get("error_message") or "",
         })
-    st.dataframe(pd.DataFrame(job_rows), use_container_width=True)
+    st.dataframe(pd.DataFrame(job_rows))
 
 
 def render_failure_injection_controller(client: ControllerClient) -> None:
-    st.header("⚡ Failure Injection & Recovery Control")
+    st.header("Scripted failure scenarios")
     col_sim, col_rec = st.columns(2)
 
     with col_sim:
@@ -246,7 +266,7 @@ def render_failure_injection_controller(client: ControllerClient) -> None:
         advance_ticks = st.number_input("Advance Ticks (Clock Steps)", min_value=1, max_value=100, value=5)
         seed_val = st.number_input("PRNG Seed", min_value=0, max_value=99999, value=42)
 
-        if st.button("🚀 Trigger Failure Simulation", type="primary"):
+        if st.button("Run scenario", icon=":material/play_arrow:", type="primary"):
             try:
                 res = client.simulate_failure(
                     scenario_name=scenario_name,
@@ -263,7 +283,7 @@ def render_failure_injection_controller(client: ControllerClient) -> None:
         target_node = st.text_input("Node ID to Recover", value="node-1")
         rec_mode = st.radio("Recovery Ordering Mode", options=["priority", "fifo"], horizontal=True)
 
-        if st.button("🛡️ Trigger Recovery", type="primary"):
+        if st.button("Trigger recovery", icon=":material/healing:", type="primary"):
             try:
                 rec_res = client.trigger_recovery(node_id=target_node.strip(), mode=rec_mode)
                 jobs = rec_res.get("jobs", [])
@@ -274,18 +294,31 @@ def render_failure_injection_controller(client: ControllerClient) -> None:
 
 
 def main() -> None:
+    scale_views.apply_style()
+    require_password()
     client, auto_refresh, interval_s = render_sidebar()
+    st.fragment(run_every=3.0)(scale_views.render_hero)(client)
 
-    st.title("🛡️ Self-Healing Storage Controller Dashboard")
-
-    tab1, tab2, tab3, tab4, tab5 = st.tabs([
-        "🖥️ Nodes",
-        "🔮 Predictions",
-        "📊 Ranked Objects",
-        "🔄 Recovery & Jobs",
-        "⚡ Controller Actions",
+    live, plan, xfer, tab1, tab2, tab3, tab4, tab5, docs = st.tabs([
+        ":material/play_circle: Live demo",
+        ":material/alt_route: Where data goes",
+        ":material/swap_horiz: Transfers & memory",
+        ":material/dns: Nodes",
+        ":material/insights: Risk predictions",
+        ":material/sort: Rescue order",
+        ":material/sync: Recovery jobs",
+        ":material/tune: Scenarios",
+        ":material/menu_book: How it works",
     ])
 
+    with live:
+        scale_views.render_live_demo(client)
+    with plan:
+        scale_views.render_failure_prediction(client)
+    with xfer:
+        scale_views.render_transfer_memory(client)
+    with docs:
+        scale_views.render_how_it_works()
     with tab1:
         render_node_overview(client)
     with tab2:

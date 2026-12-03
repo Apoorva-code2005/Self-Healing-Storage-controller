@@ -95,6 +95,66 @@ class ControllerClient:
         resp.raise_for_status()
         return resp.json()
 
+    # ------------------------------------------------------------------
+    # Scale-out: cluster, prediction, damage, remediation, transfers
+    # ------------------------------------------------------------------
+    def _get(self, path: str, **params: Any) -> Any:
+        resp = requests.get(f"{self.base_url}{path}", params=params or None, timeout=self.timeout)
+        resp.raise_for_status()
+        return resp.json()
+
+    def _post(self, path: str, timeout: Optional[float] = None, **params: Any) -> Any:
+        resp = requests.post(f"{self.base_url}{path}", params=params or None, timeout=timeout or self.timeout)
+        if resp.status_code >= 400:
+            try:
+                detail = resp.json().get("detail")
+            except ValueError:
+                detail = resp.text
+            raise RuntimeError(f"{resp.status_code}: {detail}")
+        return resp.json()
+
+    def get_cluster(self) -> Dict[str, Any]:
+        return self._get("/cluster")
+
+    def get_plan(self, node_id: str, mode: str = "priority", assume_failed: Optional[bool] = True) -> Dict[str, Any]:
+        params: Dict[str, Any] = {"mode": mode}
+        if assume_failed is not None:
+            params["assume_failed"] = str(assume_failed).lower()
+        return self._get(f"/plan/{node_id}", **params)
+
+    def get_what_if(self) -> List[Dict[str, Any]]:
+        return self._get("/what-if")
+
+    def damage_node(self, node_id: str, kind: str, count: int = 3) -> Dict[str, Any]:
+        return self._post(f"/nodes/{node_id}/damage", kind=kind, count=count)
+
+    def node_action(self, node_id: str, action: str) -> Dict[str, Any]:
+        return self._post(f"/nodes/{node_id}/{action}", timeout=30)
+
+    def scrub_node(self, node_id: str) -> Dict[str, Any]:
+        return self._post(f"/nodes/{node_id}/scrub", timeout=30)
+
+    def set_autoheal(self, enabled: bool) -> Dict[str, Any]:
+        return self._post("/autoheal", enabled=str(enabled).lower())
+
+    def get_events(self, limit: int = 30) -> List[Dict[str, Any]]:
+        return self._get("/events", limit=limit)
+
+    def get_transfers_live(self) -> Dict[str, Any]:
+        return self._get("/transfers/live")
+
+    def get_frame(self, object_id: str) -> Dict[str, Any]:
+        return self._get(f"/transfers/frame/{object_id}")
+
+    def list_objects(self, limit: int = 100) -> Dict[str, Any]:
+        return self._get("/objects", limit=limit)
+
+    def demo_seed(self, count: int = 48) -> Dict[str, Any]:
+        return self._post("/demo/seed", timeout=120, count=count)
+
+    def demo_reset(self) -> Dict[str, Any]:
+        return self._post("/demo/reset", timeout=60)
+
     def simulate_failure(
         self, scenario_name: str, advance_ticks: int = 5, seed: int = 42
     ) -> Dict[str, Any]:

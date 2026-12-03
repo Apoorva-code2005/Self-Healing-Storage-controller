@@ -2,15 +2,20 @@ from __future__ import annotations
 
 import hashlib
 import io
+import os
+from pathlib import Path
+import shutil
 import time
-from typing import Dict, List, Optional, Set
+from typing import BinaryIO, Dict, Iterator, List, Optional, Set
 import boto3
 from botocore.config import Config
+from botocore.exceptions import ClientError
 from pydantic import BaseModel, Field
 
 from app.config import NodeConfig
 
 CHUNK_SIZE = 1024 * 1024  # 1 MiB
+HOST_DISK_RESERVE_BYTES = 128 * 1024 * 1024  # local backend leaves this much of the real disk free
 
 
 class NodeReachability(BaseModel):
@@ -37,10 +42,31 @@ class StorageAdapter:
         self._configs: Dict[str, NodeConfig] = {n.id: n for n in node_configs}
         self._clients: Dict[str, any] = {}
         self._fenced_nodes: Set[str] = set()
+        self._unreachable_nodes: Set[str] = set()
+        self._errors: Dict[str, str] = {}
         self._connect_timeout = connect_timeout
+        # Injected damage per node: {"latency_ms": float, "error_rate": float}. Read by the
+        # health monitor (telemetry) and the transfer engine (slow / lossy reads).
+        self.faults: Dict[str, Dict[str, float]] = {}
+        # Last network probe per node (written by check_node_connectivity, i.e. the health monitor)
+        self._last_probe: Dict[str, NodeReachability] = {}
 
         for node in node_configs:
             self._init_client(node)
+
+    @property
+    def node_ids(self) -> List[str]:
+        return list(self._configs)
+
+    def set_node_reachability(self, node_id: str, reachable: bool, error: Optional[str] = None) -> None:
+        """Simulates a crash (reachable=False) or a reboot (reachable=True) of a node."""
+        if reachable:
+            self._unreachable_nodes.discard(node_id)
+            self._errors.pop(node_id, None)
+        else:
+            self._unreachable_nodes.add(node_id)
+            if error:
+                self._errors[node_id] = error
 
     def _init_client(self, node: NodeConfig) -> None:
         client_config = Config(
@@ -76,9 +102,26 @@ class StorageAdapter:
             raise KeyError(f"Unknown node ID: {node_id}")
         if self.is_fenced(node_id):
             raise ConnectionError(f"Node '{node_id}' is fenced (simulated failure).")
+        if node_id in self._unreachable_nodes:
+            raise ConnectionError(f"Node '{node_id}' is unreachable (simulated crash).")
         return self._clients[node_id]
 
     def check_node_connectivity(self, node_id: str) -> NodeReachability:
+        """Live per-node probe; remembers network results for cached_reachability."""
+        result = self._probe_node(node_id)
+        if not self.is_fenced(node_id) and node_id not in self._unreachable_nodes:
+            self._last_probe[node_id] = result
+        return result
+
+    def cached_reachability(self, node_id: str) -> NodeReachability:
+        """The monitor's last probe, so request handlers never wait on a dead node (a stopped
+        container takes seconds to fail DNS). Software fence / crash flags still apply instantly."""
+        hit = getattr(self, "_last_probe", {}).get(node_id)
+        if hit is None or self.is_fenced(node_id) or node_id in self._unreachable_nodes:
+            return self.check_node_connectivity(node_id)
+        return hit
+
+    def _probe_node(self, node_id: str) -> NodeReachability:
         """Performs a per-node reachability check using S3 list_buckets."""
         if node_id not in self._configs:
             return NodeReachability(
@@ -99,6 +142,18 @@ class StorageAdapter:
                 virtual_capacity_bytes=node.virtual_capacity_bytes,
                 free_bytes=node.virtual_capacity_bytes,
                 status="fenced",
+                risk_score=1.0,
+            )
+
+        if node_id in self._unreachable_nodes:
+            return NodeReachability(
+                node_id=node.id,
+                endpoint_url=node.endpoint_url,
+                reachable=False,
+                error=self._errors.get(node_id, "Connection refused (simulated crash)"),
+                virtual_capacity_bytes=node.virtual_capacity_bytes,
+                free_bytes=node.virtual_capacity_bytes,
+                status="failed",
                 risk_score=1.0,
             )
 
@@ -133,9 +188,10 @@ class StorageAdapter:
                 risk_score=1.0,
             )
 
-    def check_all_nodes(self) -> List[NodeReachability]:
-        """Checks reachability for all registered storage nodes."""
-        return [self.check_node_connectivity(node_id) for node_id in self._configs]
+    def check_all_nodes(self, cached: bool = False) -> List[NodeReachability]:
+        """Checks reachability for all registered storage nodes (cached=True: monitor's last probe)."""
+        probe = self.cached_reachability if cached else self.check_node_connectivity
+        return [probe(node_id) for node_id in self._configs]
 
     def ensure_bucket(self, node_id: str, bucket: str = "objects") -> None:
         """Ensures the destination S3 bucket exists on the node."""
@@ -154,11 +210,18 @@ class StorageAdapter:
         client = self.get_client(node_id)
         client.put_object(Bucket=bucket, Key=key, Body=data)
 
+    def _open(self, node_id: str, key: str, bucket: str) -> Dict:
+        """GetObject, raising KeyError for a missing object like the other backends do."""
+        try:
+            return self.get_client(node_id).get_object(Bucket=bucket, Key=key)
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") in ("NoSuchKey", "NoSuchBucket", "404"):
+                raise KeyError(key) from exc
+            raise
+
     def get_object(self, node_id: str, key: str, bucket: str = "objects") -> bytes:
         """Fetches object bytes under key from the specified node."""
-        client = self.get_client(node_id)
-        resp = client.get_object(Bucket=bucket, Key=key)
-        return resp["Body"].read()
+        return self._open(node_id, key, bucket)["Body"].read()
 
     def delete_object(self, node_id: str, key: str, bucket: str = "objects") -> None:
         """Deletes an object under key from the specified node."""
@@ -170,9 +233,7 @@ class StorageAdapter:
 
         Never loads the whole object into memory. Raises if the node is unavailable.
         """
-        client = self.get_client(node_id)
-        resp = client.get_object(Bucket=bucket, Key=key)
-        body = resp["Body"]
+        body = self._open(node_id, key, bucket)["Body"]
         h = hashlib.sha256()
         while True:
             chunk = body.read(CHUNK_SIZE)
@@ -188,33 +249,56 @@ class StorageAdapter:
         key: str,
         bucket: str = "objects",
     ) -> int:
-        """Copies key from source_node to target_node in 1 MiB chunks.
+        """Copies key from source_node to target_node through the framed transfer engine.
 
         Returns bytes_copied. Respects fencing on both nodes.
         The source is never modified or deleted.
         If the target already holds the key it is overwritten.
+        Memory stays bounded (window x chunk) instead of buffering the whole object.
         """
-        # Validate both nodes are reachable before touching anything
-        src_client = self.get_client(source_node_id)  # raises if fenced/unknown
-        self.get_client(target_node_id)               # raises if fenced/unknown
+        from app.services.transfer import transfer_object  # local import: transfer is adapter-agnostic
 
-        resp = src_client.get_object(Bucket=bucket, Key=key)
-        body = resp["Body"]
+        self.get_client(source_node_id)  # raises if fenced/unknown
+        self.get_client(target_node_id)
+        return transfer_object(self, source_node_id, target_node_id, key).bytes_raw
 
-        buf = io.BytesIO()
-        bytes_copied = 0
+    # ------------------------------------------------------------------
+    # Streaming primitives used by the transfer engine
+    # ------------------------------------------------------------------
+    def iter_chunks(self, node_id: str, key: str, chunk_size: int = CHUNK_SIZE, bucket: str = "objects") -> Iterator[bytes]:
+        """Yields the object in chunk_size pieces without loading it whole."""
+        body = self._open(node_id, key, bucket)["Body"]
         while True:
-            chunk = body.read(CHUNK_SIZE)
+            chunk = body.read(chunk_size)
             if not chunk:
-                break
-            buf.write(chunk)
-            bytes_copied += len(chunk)
+                return
+            yield chunk
 
-        self.ensure_bucket(target_node_id, bucket=bucket)
-        tgt_client = self.get_client(target_node_id)
-        buf.seek(0)
-        tgt_client.put_object(Bucket=bucket, Key=key, Body=buf.read())
-        return bytes_copied
+    def put_stream(self, node_id: str, key: str, fileobj: BinaryIO, bucket: str = "objects") -> None:
+        """Commits a fully received, verified object in one step (S3 PUT is atomic per key)."""
+        self.ensure_bucket(node_id, bucket=bucket)
+        self.get_client(node_id).put_object(Bucket=bucket, Key=key, Body=fileobj)
+
+    def corrupt_object(self, node_id: str, key: str, bucket: str = "objects") -> None:
+        """Damage injection: flips bytes in the middle of the stored object (silent bit rot)."""
+        data = bytearray(self.get_object(node_id, key, bucket=bucket))
+        if not data:
+            return
+        mid = len(data) // 2
+        for i in range(mid, min(mid + 64, len(data))):
+            data[i] ^= 0xFF
+        self.put_object(node_id, key, bytes(data), bucket=bucket)
+
+    def wipe_node(self, node_id: str, bucket: str = "objects") -> int:
+        """Re-image: deletes every object on the node. Returns the number deleted."""
+        self.ensure_bucket(node_id, bucket=bucket)
+        client = self.get_client(node_id)
+        deleted = 0
+        for page in client.get_paginator("list_objects_v2").paginate(Bucket=bucket):
+            for item in page.get("Contents", []):
+                client.delete_object(Bucket=bucket, Key=item["Key"])
+                deleted += 1
+        return deleted
 
 
 class InMemoryStorageAdapter(StorageAdapter):
@@ -229,17 +313,9 @@ class InMemoryStorageAdapter(StorageAdapter):
         self._latencies: Dict[str, float] = {n.id: 1.0 for n in node_configs}
         self._errors: Dict[str, str] = {}
         self._connect_timeout = 2.0
+        self.faults: Dict[str, Dict[str, float]] = {}
         # Test hook: fail after this many bytes when writing to the keyed node
         self._fail_after_bytes: Dict[str, int] = {}
-
-    def set_node_reachability(self, node_id: str, reachable: bool, error: Optional[str] = None) -> None:
-        if reachable:
-            self._unreachable_nodes.discard(node_id)
-            self._errors.pop(node_id, None)
-        else:
-            self._unreachable_nodes.add(node_id)
-            if error:
-                self._errors[node_id] = error
 
     def set_fail_after_bytes(self, node_id: str, after_bytes: int) -> None:
         """Test hook: cause writes to node_id to fail after after_bytes bytes copied."""
@@ -374,3 +450,153 @@ class InMemoryStorageAdapter(StorageAdapter):
             self._storage[target_node_id] = {}
         self._storage[target_node_id][key] = b"".join(chunks)
         return bytes_copied
+
+    def iter_chunks(self, node_id: str, key: str, chunk_size: int = CHUNK_SIZE, bucket: str = "objects") -> Iterator[bytes]:
+        data = self.get_object(node_id, key, bucket=bucket)
+        for i in range(0, len(data), chunk_size):
+            yield data[i:i + chunk_size]
+
+    def put_stream(self, node_id: str, key: str, fileobj: BinaryIO, bucket: str = "objects") -> None:
+        """Reads the spooled object and commits it; honours the fail-after-bytes test hook."""
+        self._check_available(node_id)
+        fail_at = self._fail_after_bytes.get(node_id)
+        parts, total = [], 0
+        while True:
+            chunk = fileobj.read(CHUNK_SIZE)
+            if not chunk:
+                break
+            if fail_at is not None and total + len(chunk) > fail_at:
+                raise ConnectionError(f"Node '{node_id}' failed after {fail_at} bytes (test hook)")
+            parts.append(chunk)
+            total += len(chunk)
+        self.put_object(node_id, key, b"".join(parts), bucket=bucket)
+
+    def wipe_node(self, node_id: str, bucket: str = "objects") -> int:
+        self._check_available(node_id)
+        deleted = len(self._storage.get(node_id, {}))
+        self._storage[node_id] = {}
+        return deleted
+
+
+class LocalDiskStorageAdapter(InMemoryStorageAdapter):
+    """Each node is a real folder: <root>/<node_id>/<key>.
+
+    Gives a 15-node cluster on one laptop without 15 containers. Bytes really move
+    between folders, corruption really flips bytes on disk, and writes are atomic
+    (temp file + fsync + rename) so a crash mid-copy never leaves a half object.
+    Crash / fence / fault state lives in memory (inherited) and resets on restart.
+    """
+
+    def __init__(self, node_configs: List[NodeConfig], root: str | Path):
+        super().__init__(node_configs)
+        self._root = Path(root)
+        self._storage = {}  # unused: bytes live on disk
+        for n in node_configs:
+            (self._root / n.id).mkdir(parents=True, exist_ok=True)
+
+    def _path(self, node_id: str, key: str) -> Path:
+        if "/" in key or "\\" in key or ".." in key:
+            raise ValueError(f"Illegal object key: {key!r}")
+        return self._root / node_id / key
+
+    def node_path(self, node_id: str) -> Path:
+        return self._root / node_id
+
+    def put_object(self, node_id: str, key: str, data: bytes, bucket: str = "objects") -> None:
+        self.put_stream(node_id, key, io.BytesIO(data), bucket=bucket)
+
+    def get_object(self, node_id: str, key: str, bucket: str = "objects") -> bytes:
+        self._check_available(node_id)
+        try:
+            return self._path(node_id, key).read_bytes()
+        except FileNotFoundError:
+            raise KeyError(f"Object '{key}' not found on node '{node_id}'")
+
+    def delete_object(self, node_id: str, key: str, bucket: str = "objects") -> None:
+        self._check_available(node_id)
+        self._path(node_id, key).unlink(missing_ok=True)
+
+    def iter_chunks(self, node_id: str, key: str, chunk_size: int = CHUNK_SIZE, bucket: str = "objects") -> Iterator[bytes]:
+        self._check_available(node_id)
+        try:
+            f = open(self._path(node_id, key), "rb")
+        except FileNotFoundError:
+            raise KeyError(f"Object '{key}' not found on node '{node_id}'")
+        with f:
+            while chunk := f.read(chunk_size):
+                yield chunk
+
+    def stream_sha256(self, node_id: str, key: str, bucket: str = "objects") -> str:
+        h = hashlib.sha256()
+        for chunk in self.iter_chunks(node_id, key, CHUNK_SIZE):
+            h.update(chunk)
+        return h.hexdigest()
+
+    def put_stream(self, node_id: str, key: str, fileobj: BinaryIO, bucket: str = "objects") -> None:
+        self._check_available(node_id)
+        size = fileobj.seek(0, os.SEEK_END)
+        fileobj.seek(0)
+        # Virtual quotas are a simulation; the host disk is real. Never fill it.
+        if shutil.disk_usage(self._root).free - size < HOST_DISK_RESERVE_BYTES:
+            raise OSError(28, f"host disk nearly full: refusing write to keep {HOST_DISK_RESERVE_BYTES >> 20} MiB free")
+        fail_at = self._fail_after_bytes.get(node_id)
+        final = self._path(node_id, key)
+        final.parent.mkdir(parents=True, exist_ok=True)
+        tmp = final.with_name(final.name + ".part")
+        total = 0
+        try:
+            with open(tmp, "wb") as out:
+                while chunk := fileobj.read(CHUNK_SIZE):
+                    if fail_at is not None and total + len(chunk) > fail_at:
+                        raise ConnectionError(f"Node '{node_id}' failed after {fail_at} bytes (test hook)")
+                    out.write(chunk)
+                    total += len(chunk)
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(tmp, final)  # atomic commit: readers see old or new, never partial
+        finally:
+            tmp.unlink(missing_ok=True)
+
+    def copy_object(self, source_node_id: str, target_node_id: str, key: str, bucket: str = "objects") -> int:
+        from app.services.transfer import transfer_object
+
+        self._check_available(source_node_id)
+        self._check_available(target_node_id)
+        return transfer_object(self, source_node_id, target_node_id, key).bytes_raw
+
+    def corrupt_object(self, node_id: str, key: str, bucket: str = "objects") -> None:
+        """Flips bytes in place on disk, bypassing the atomic write path - like real bit rot."""
+        self._check_available(node_id)
+        path = self._path(node_id, key)
+        size = path.stat().st_size
+        if size == 0:
+            return
+        with open(path, "r+b") as f:
+            f.seek(size // 2)
+            block = f.read(64)
+            f.seek(size // 2)
+            f.write(bytes(b ^ 0xFF for b in block))
+
+    def wipe_node(self, node_id: str, bucket: str = "objects") -> int:
+        self._check_available(node_id)
+        folder = self.node_path(node_id)
+        deleted = sum(1 for p in folder.iterdir() if p.is_file()) if folder.exists() else 0
+        shutil.rmtree(folder, ignore_errors=True)
+        folder.mkdir(parents=True, exist_ok=True)
+        return deleted
+
+    def stored_bytes(self, node_id: str) -> int:
+        folder = self.node_path(node_id)
+        return sum(p.stat().st_size for p in folder.iterdir() if p.is_file()) if folder.exists() else 0
+
+
+def make_storage_adapter(cfg) -> StorageAdapter:
+    """Builds the adapter selected by cfg.storage.backend."""
+    backend = cfg.storage.backend
+    if backend == "local":
+        return LocalDiskStorageAdapter(cfg.nodes, cfg.storage.local_root)
+    if backend == "memory":
+        return InMemoryStorageAdapter(cfg.nodes)
+    if backend == "s3":
+        return StorageAdapter(cfg.nodes)
+    raise ValueError(f"Unknown storage backend '{backend}' (use local, s3 or memory)")

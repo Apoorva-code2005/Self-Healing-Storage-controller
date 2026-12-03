@@ -15,6 +15,26 @@ class NodeConfig(BaseModel):
     secret_key: str = "minioadmin"
     region: str = "us-east-1"
     virtual_capacity_bytes: int = Field(default=10 * 1024 * 1024 * 1024)  # 10 GiB virtual quota
+    rack: Optional[str] = None  # failure domain; replicas of one object are spread across racks
+
+
+class StorageConfig(BaseModel):
+    backend: str = "s3"  # "s3" (MinIO/Silo containers) | "local" (one folder per node) | "memory"
+    local_root: str = "data/nodes"
+
+
+class TransferConfig(BaseModel):
+    """Inter-node transfer engine settings (app/services/transfer.py)."""
+    chunk_size_bytes: int = 256 * 1024       # each chunk becomes one framed message
+    window_chunks: int = 4                   # bounded in-flight queue -> backpressure
+    spool_max_bytes: int = 8 * 1024 * 1024   # receiver buffers in RAM up to this, then spills to disk
+    compression: bool = True                 # zlib per chunk, only kept when it shrinks the chunk
+    realtime: bool = False                   # True = really sleep to the link speed (live demo)
+    # Link model. None -> fall back to policy.bandwidth_bytes_per_s and 0 ms.
+    intra_rack_bandwidth_bps: Optional[int] = None
+    inter_rack_bandwidth_bps: Optional[int] = None
+    intra_rack_latency_ms: float = 0.0
+    inter_rack_latency_ms: float = 0.0
 
 
 class PolicyConfig(BaseModel):
@@ -59,11 +79,16 @@ class AppInfo(BaseModel):
     version: str = "0.1.0"
     env: str = "development"
     worker_enabled: bool = True  # set False in tests to skip background worker
+    monitor_interval_s: float = 2.0  # health monitor + background scrub period (0 disables)
+    scrub_batch: int = 25            # replicas re-hashed per monitor tick
+    auto_heal: bool = False          # act on recommendations without an operator click
 
 
 class AppConfig(BaseModel):
     app: AppInfo = Field(default_factory=AppInfo)
     nodes: List[NodeConfig] = Field(default_factory=list)
+    storage: StorageConfig = Field(default_factory=StorageConfig)
+    transfer: TransferConfig = Field(default_factory=TransferConfig)
     policy: PolicyConfig = Field(default_factory=PolicyConfig)
     weights: WeightsConfig = Field(default_factory=WeightsConfig)
     thresholds: ThresholdsConfig = Field(default_factory=ThresholdsConfig)
@@ -112,4 +137,11 @@ def load_config(config_path: Optional[str | Path] = None) -> AppConfig:
             if default_password and node.get("secret_key") == "minioadmin":
                 node["secret_key"] = default_password
 
-    return AppConfig(**data)
+    cfg = AppConfig(**data)
+    if os.getenv("STORAGE_BACKEND"):
+        cfg.storage.backend = os.environ["STORAGE_BACKEND"]
+    # Inside docker compose the nodes are reached by service name (e.g. http://{id}:9000), not the host ports
+    if os.getenv("NODE_ENDPOINT_TEMPLATE"):
+        for node in cfg.nodes:
+            node.endpoint_url = os.environ["NODE_ENDPOINT_TEMPLATE"].format(id=node.id)
+    return cfg

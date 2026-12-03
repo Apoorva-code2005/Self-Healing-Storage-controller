@@ -23,10 +23,18 @@ from app.db.repository import (
     get_nodes_with_capacity,
     get_object,
 )
-from app.jobs.evacuation import _insert_replica, _register_success, _set_object_status
+from app.jobs.evacuation import (
+    _insert_replica,
+    _mark_replica_corrupt,
+    _record_transfer,
+    _register_success,
+    _set_object_status,
+    _transfer,
+)
 from app.services.placement import select_destinations
 from app.services.priority import count_healthy_verified_replicas
 from app.services.scenario_clock import ScenarioClock
+from app.services.transfer import ChecksumMismatch
 from app.storage.adapter import StorageAdapter
 
 log = logging.getLogger(__name__)
@@ -52,7 +60,7 @@ def is_node_hard_failed(
         try:
             cursor = db.execute("SELECT status FROM nodes WHERE node_id = ?", (node_id,))
             row = cursor.fetchone()
-            if row and row[0] in ("failed", "fenced"):
+            if row and row[0] in ("failed", "fenced", "cut_off"):
                 return True
         except Exception:
             pass
@@ -83,6 +91,10 @@ def find_surviving_replicas(
         if is_node_hard_failed(adapter, nid, db):
             continue
         surviving.append(dict(row))
+    # Read from healthy nodes first; quarantined/repairing nodes are a last-resort source
+    # (safe, because every transfer is verified against the metadata checksum).
+    status = {r["node_id"]: r["status"] for r in db.execute("SELECT node_id, status FROM nodes")}
+    surviving.sort(key=lambda r: status.get(r["node_id"], "healthy") != "healthy")
     return surviving
 
 
@@ -212,12 +224,18 @@ def _run_rereplication(
 
     for attempt in range(MAX_RETRIES + 1):
         try:
-            bytes_copied = adapter.copy_object(read_source_node_id, target_node_id, key)
-            duration_s = bytes_copied / max(policy.bandwidth_bytes_per_s, 1)
-            clock.advance(duration_s)
-            update_job(db, job_id, bytes_transferred=bytes_copied)
+            stats = _transfer(db, adapter, config, job, obj, read_source_node_id, target_node_id)
+            bytes_copied = stats.bytes_raw
+            _record_transfer(db, job_id, stats, clock)
             copy_error = None
             break
+        except ChecksumMismatch as exc:
+            # This surviving copy is damaged too: quarantine it and try the next one.
+            log.warning("Job %s: replica on %s is corrupt (%s); trying another source", job_id, read_source_node_id, exc)
+            _mark_replica_corrupt(db, object_id, read_source_node_id)
+            update_job(db, job_id, source_node_id="", verification_result="mismatch")
+            job = {**job, "source_node_id": ""}
+            return _run_rereplication(job, db, adapter, clock, config, failed_node_id, object_id)
         except (ConnectionError, Exception) as exc:
             copy_error = exc
             if attempt < MAX_RETRIES:

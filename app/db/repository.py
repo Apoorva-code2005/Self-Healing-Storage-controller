@@ -13,14 +13,15 @@ def sync_nodes(conn: sqlite3.Connection, node_configs: List[NodeConfig]) -> None
     for node in node_configs:
         cursor.execute(
             """
-            INSERT INTO nodes (node_id, name, endpoint, virtual_capacity_bytes)
-            VALUES (?, ?, ?, ?)
+            INSERT INTO nodes (node_id, name, endpoint, virtual_capacity_bytes, rack)
+            VALUES (?, ?, ?, ?, ?)
             ON CONFLICT(node_id) DO UPDATE SET
                 name = excluded.name,
                 endpoint = excluded.endpoint,
-                virtual_capacity_bytes = excluded.virtual_capacity_bytes
+                virtual_capacity_bytes = excluded.virtual_capacity_bytes,
+                rack = excluded.rack
             """,
-            (node.id, node.name, node.endpoint_url, node.virtual_capacity_bytes),
+            (node.id, node.name, node.endpoint_url, node.virtual_capacity_bytes, node.rack),
         )
     conn.commit()
 
@@ -31,8 +32,9 @@ def get_nodes_with_capacity(conn: sqlite3.Connection) -> Dict[str, Dict[str, Any
     cursor.execute(
         """
         SELECT n.node_id, n.name, n.endpoint, n.status, n.virtual_capacity_bytes,
-               n.load_metric, n.risk_score, n.risk_updated_at, n.telemetry_source, n.last_seen_at,
-               COALESCE(SUM(CASE WHEN r.status != 'lost' THEN o.size_bytes ELSE 0 END), 0) AS used_bytes
+               n.load_metric, n.risk_score, n.risk_updated_at, n.telemetry_source, n.last_seen_at, n.rack,
+               COALESCE(SUM(CASE WHEN r.status != 'lost' THEN o.size_bytes ELSE 0 END), 0) AS used_bytes,
+               COUNT(r.replica_id) AS replica_count
         FROM nodes n
         LEFT JOIN replicas r ON r.node_id = n.node_id
         LEFT JOIN objects o ON o.object_id = r.object_id
@@ -57,8 +59,24 @@ def get_nodes_with_capacity(conn: sqlite3.Connection) -> Dict[str, Dict[str, Any
             "risk_updated_at": row["risk_updated_at"],
             "telemetry_source": row["telemetry_source"],
             "last_seen_at": row["last_seen_at"],
+            "rack": row["rack"],
+            "replica_count": int(row["replica_count"]),
         }
     return result
+
+
+def record_event(conn: sqlite3.Connection, node_id: Optional[str], kind: str, message: str) -> None:
+    """Appends a human-readable entry to the cluster event log (shown live on the dashboard)."""
+    conn.execute(
+        "INSERT INTO cluster_events (timestamp_utc, node_id, kind, message) VALUES (?, ?, ?, ?)",
+        (datetime.now(timezone.utc).isoformat(), node_id, kind, message),
+    )
+    conn.commit()
+
+
+def list_events(conn: sqlite3.Connection, limit: int = 50) -> List[Dict[str, Any]]:
+    cursor = conn.execute("SELECT * FROM cluster_events ORDER BY event_id DESC LIMIT ?", (limit,))
+    return [dict(r) for r in cursor.fetchall()]
 
 
 def get_node(conn: sqlite3.Connection, node_id: str) -> Optional[Dict[str, Any]]:
@@ -76,21 +94,42 @@ def choose_initial_placement(
 
     Ties are broken deterministically by node_id in alphabetical order.
     """
+    chosen = choose_placement_nodes(conn, reachable_node_ids, size_bytes, count=1)
+    return chosen[0] if chosen else None
+
+
+def choose_placement_nodes(
+    conn: sqlite3.Connection,
+    reachable_node_ids: List[str],
+    size_bytes: int,
+    count: int,
+) -> List[Dict[str, Any]]:
+    """Picks up to `count` distinct nodes for a new object's replicas.
+
+    Greedy, deterministic: each pick prefers a rack not used yet, then most free
+    virtual capacity, then node_id. Only healthy nodes that fit the object qualify.
+    """
     capacities = get_nodes_with_capacity(conn)
-    candidates = []
-
-    for nid in reachable_node_ids:
-        if nid in capacities:
-            info = capacities[nid]
-            if info["free_bytes"] >= size_bytes:
-                candidates.append((info["free_bytes"], nid, info))
-
-    if not candidates:
-        return None
-
-    # Sort descending by free_bytes, ascending by node_id
-    candidates.sort(key=lambda x: (-x[0], x[1]))
-    return candidates[0][2]
+    candidates = [
+        capacities[nid] for nid in reachable_node_ids
+        if nid in capacities
+        and capacities[nid]["free_bytes"] >= size_bytes
+        and capacities[nid]["status"] in ("healthy", "degraded")
+    ]
+    # Degraded nodes are a last resort: a fresh write should not land on a predicted-failing disk.
+    chosen: List[Dict[str, Any]] = []
+    used_racks: set = set()
+    while candidates and len(chosen) < count:
+        candidates.sort(key=lambda n: (
+            n["status"] != "healthy",
+            n["rack"] is not None and n["rack"] in used_racks,
+            -n["free_bytes"],
+            n["node_id"],
+        ))
+        pick = candidates.pop(0)
+        chosen.append(pick)
+        used_racks.add(pick["rack"])
+    return chosen
 
 
 def create_object_and_replica(

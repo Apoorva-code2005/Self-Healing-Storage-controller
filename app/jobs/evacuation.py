@@ -30,6 +30,7 @@ from app.db.repository import (
 from app.services.placement import select_destinations
 from app.services.priority import count_healthy_verified_replicas
 from app.services.scenario_clock import ScenarioClock
+from app.services.transfer import ChecksumMismatch, TransferStats, link_between, transfer_object
 from app.storage.adapter import StorageAdapter
 
 log = logging.getLogger(__name__)
@@ -50,6 +51,11 @@ def _insert_replica(
     now: str,
 ) -> None:
     """Register a new verified valid non-authoritative replica."""
+    # A fresh good copy supersedes any corrupt/stale record of the same object on that node.
+    conn.execute(
+        "DELETE FROM replicas WHERE object_id = ? AND node_id = ? AND status != 'valid'",
+        (object_id, node_id),
+    )
     replica_id = str(uuid.uuid4())
     conn.execute(
         """
@@ -59,6 +65,56 @@ def _insert_replica(
         ) VALUES (?, ?, ?, ?, 1, 0, 'valid', ?, ?)
         """,
         (replica_id, object_id, node_id, checksum_sha256, now, now),
+    )
+    conn.commit()
+
+
+def _transfer(
+    db: sqlite3.Connection,
+    adapter: StorageAdapter,
+    config: AppConfig,
+    job: Dict[str, Any],
+    obj: Dict[str, Any],
+    source: str,
+    target: str,
+) -> TransferStats:
+    """Moves one object through the framed transfer engine over the modeled rack link."""
+    nodes = get_nodes_with_capacity(db)
+    link = link_between(
+        config.transfer, config.policy.bandwidth_bytes_per_s,
+        nodes.get(source, {}).get("rack"), nodes.get(target, {}).get("rack"),
+    )
+    return transfer_object(
+        adapter, source, target, obj["object_id"],
+        expected_sha256=obj["checksum_sha256"], size_hint=int(obj["size_bytes"]),
+        link=link, tcfg=config.transfer,
+        label={"job_id": job["job_id"], "job_type": job.get("job_type"),
+               "object_id": obj["object_id"], "object_name": obj.get("object_name")},
+    )
+
+
+def _record_transfer(db: sqlite3.Connection, job_id: str, stats: TransferStats, clock: ScenarioClock) -> None:
+    clock.advance(stats.modeled_duration_s)  # simulated time moves by the link-model duration
+    update_job(
+        db, job_id,
+        target_node_id=stats.target,
+        bytes_transferred=stats.bytes_raw,
+        chunks_total=stats.chunks,
+        wire_bytes=stats.wire_bytes,
+        duration_ms=round(stats.duration_s * 1000, 2),
+        ttfb_ms=round(stats.ttfb_ms, 2),
+        throughput_bps=round(stats.throughput_bps, 1),
+        compression_ratio=stats.compression_ratio,
+        peak_buffer_bytes=stats.peak_buffer_bytes,
+        retransmits=stats.retransmits,
+        link_type=stats.link_kind,
+    )
+
+
+def _mark_replica_corrupt(conn: sqlite3.Connection, object_id: str, node_id: str) -> None:
+    conn.execute(
+        "UPDATE replicas SET status = 'corrupt', verified = 0 WHERE object_id = ? AND node_id = ?",
+        (object_id, node_id),
     )
     conn.commit()
 
@@ -184,7 +240,8 @@ def _run_job(
 
     # ------------------------------------------------------------------ 2. Destination
     nodes_map = get_nodes_with_capacity(db)
-    candidate_nodes = list(nodes_map.values())
+    # A crashed node may still say "healthy" in the DB until the monitor notices: probe it.
+    candidate_nodes = [n for n in nodes_map.values() if not is_node_hard_failed(adapter, n["node_id"], db)]
 
     destinations = select_destinations(
         source_node_id=source_node_id,
@@ -209,6 +266,7 @@ def _run_job(
         return "blocked"
 
     target_node_id: str = destinations[0]["node_id"]
+    update_job(db, job_id, target_node_id=target_node_id)
 
     # ------------------------------------------------------------------ 3. Idempotency check
     try:
@@ -229,13 +287,23 @@ def _run_job(
 
     for attempt in range(MAX_RETRIES + 1):
         try:
-            bytes_copied = adapter.copy_object(source_node_id, target_node_id, key)
-            # Advance clock for simulated transfer time
-            duration_s = bytes_copied / max(policy.bandwidth_bytes_per_s, 1)
-            clock.advance(duration_s)
-            update_job(db, job_id, bytes_transferred=bytes_copied)
+            stats = _transfer(db, adapter, config, job, obj, source_node_id, target_node_id)
+            bytes_copied = stats.bytes_raw
+            _record_transfer(db, job_id, stats, clock)
             copy_error = None
             break
+        except ChecksumMismatch as exc:
+            # The source copy itself is damaged: never propagate it. Rebuild from a good peer.
+            from app.jobs.rereplication import find_surviving_replicas
+            _mark_replica_corrupt(db, object_id, source_node_id)
+            update_job(db, job_id, verification_result="mismatch", error_message=str(exc))
+            if find_surviving_replicas(db, adapter, object_id, exclude_node_ids={source_node_id}):
+                log.warning("Job %s: source copy corrupt; re-replicating from a healthy peer", job_id)
+                update_job(db, job_id, job_type="re_replicate")
+                return _run_rereplication(job, db, adapter, clock, config, source_node_id, object_id)
+            _set_object_status(db, object_id, "lost")
+            update_job(db, job_id, status="failed", finished_at=_now_iso(clock))
+            return "failed"
         except (ConnectionError, Exception) as exc:
             copy_error = exc
             if is_node_hard_failed(adapter, source_node_id, db):

@@ -130,10 +130,36 @@ CREATE TABLE IF NOT EXISTS object_leases (
 );
 """
 
+# V4: scale-out. Rack (failure domain) per node, transfer-engine metrics and the
+# planner's predicted destination per job, and a human-readable cluster event log.
+MIGRATION_V4 = """
+ALTER TABLE nodes ADD COLUMN rack TEXT;
+
+ALTER TABLE migration_jobs ADD COLUMN predicted_target_node_id TEXT;
+ALTER TABLE migration_jobs ADD COLUMN chunks_total INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE migration_jobs ADD COLUMN wire_bytes INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE migration_jobs ADD COLUMN duration_ms REAL;
+ALTER TABLE migration_jobs ADD COLUMN ttfb_ms REAL;
+ALTER TABLE migration_jobs ADD COLUMN throughput_bps REAL;
+ALTER TABLE migration_jobs ADD COLUMN compression_ratio REAL;
+ALTER TABLE migration_jobs ADD COLUMN peak_buffer_bytes INTEGER;
+ALTER TABLE migration_jobs ADD COLUMN retransmits INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE migration_jobs ADD COLUMN link_type TEXT;
+
+CREATE TABLE IF NOT EXISTS cluster_events (
+    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp_utc TEXT NOT NULL,
+    node_id TEXT,
+    kind TEXT NOT NULL,
+    message TEXT NOT NULL
+);
+"""
+
 MIGRATIONS: Dict[int, str] = {
     1: MIGRATION_V1,
     2: MIGRATION_V2,
     3: MIGRATION_V3,
+    4: MIGRATION_V4,
 }
 
 

@@ -17,11 +17,11 @@ def test_migrations_fresh_db():
     conn = make_fresh_conn()
     run_migrations(conn)
 
-    # Check schema_migrations table has all 3 versions
+    # Check schema_migrations table has every version
     cursor = conn.cursor()
     cursor.execute("SELECT version FROM schema_migrations ORDER BY version")
     versions = [r[0] for r in cursor.fetchall()]
-    assert versions == [1, 2, 3], f"Expected [1,2,3], got {versions}"
+    assert versions == sorted(MIGRATIONS), f"Expected {sorted(MIGRATIONS)}, got {versions}"
 
     # Verify V3 tables exist by inserting and selecting
     cursor.execute(
@@ -64,7 +64,7 @@ def test_migrations_idempotent_already_migrated():
     assert row is not None, "Existing row was lost after re-migration"
     assert row[0] == "j2"
 
-    # schema_migrations should still have exactly 3 rows (no duplicates)
+    # schema_migrations should still have one row per migration (no duplicates)
     cursor.execute("SELECT COUNT(*) FROM schema_migrations")
     count = cursor.fetchone()[0]
-    assert count == 3, f"Expected 3 migration rows, got {count}"
+    assert count == len(MIGRATIONS), f"Expected {len(MIGRATIONS)} migration rows, got {count}"

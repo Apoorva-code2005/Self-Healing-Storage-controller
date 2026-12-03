@@ -19,6 +19,7 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 
 from app.config import AppConfig, load_config
+from app.db.repository import choose_placement_nodes, list_events, record_event
 from app.db import (
     choose_initial_placement,
     create_connection,
@@ -36,7 +37,7 @@ from app.db import (
     list_recent_jobs,
 )
 from app.jobs.evacuation import redundancy_status
-from app.jobs.worker import process_next_job, run_worker
+from app.jobs.worker import process_next_job, run_monitor, run_worker
 from app.schemas.objects import ObjectListResponse, UploadResponse
 from app.schemas.telemetry import (
     PredictionResponse,
@@ -46,11 +47,24 @@ from app.schemas.telemetry import (
 from app.services.failure_injection import execute_scenario, load_scenario
 from app.services.placement import select_destinations
 from app.services.priority import count_healthy_verified_replicas, rank_objects
+from app.services.planner import predict_recovery, what_if_matrix, _num
+from app.services.remediation import (
+    ADMIN_STATES,
+    DAMAGE_KINDS,
+    RemediationError,
+    apply_action,
+    corrupt_counts,
+    enqueue_recovery,
+    inject_damage,
+    recommend_action,
+    scrub_node,
+)
 from app.services.scenario_clock import ScenarioClock
-from app.storage.adapter import NodeReachability, StorageAdapter
+from app.services import transfer as transfer_engine
+from app.storage.adapter import NodeReachability, StorageAdapter, make_storage_adapter
 
 app_config: AppConfig = load_config()
-storage_adapter: StorageAdapter = StorageAdapter(app_config.nodes)
+storage_adapter: StorageAdapter = make_storage_adapter(app_config)
 _db_connection: Optional[sqlite3.Connection] = None
 
 
@@ -163,6 +177,78 @@ async def parse_multipart_upload(request: Request) -> Tuple[str, bytes, int, int
     return valid_filename, file_bytes, criticality, required_replica_count
 
 
+def store_new_object(
+    db: sqlite3.Connection,
+    adp: StorageAdapter,
+    filename: str,
+    file_bytes: bytes,
+    criticality: int,
+    required_replica_count: int,
+) -> Dict[str, Any]:
+    """Writes a new object to `required_replica_count` nodes on distinct racks.
+
+    The first copy is authoritative. If fewer nodes can take it than required, the
+    write still succeeds (data is safe on >= 1 node) but the object is 'at_risk'
+    until recovery adds the missing copies.
+    """
+    hasher = hashlib.sha256()
+    for offset in range(0, len(file_bytes), 65536):
+        hasher.update(file_bytes[offset:offset + 65536])
+    checksum = hasher.hexdigest()
+    size_bytes = len(file_bytes)
+
+    reachable_node_ids = [n.node_id for n in adp.check_all_nodes(cached=True) if n.reachable and not n.fenced]
+    if not reachable_node_ids:
+        raise HTTPException(status_code=503, detail="No reachable storage nodes available")
+
+    chosen = choose_placement_nodes(db, reachable_node_ids, size_bytes, required_replica_count)
+    if not chosen:
+        raise HTTPException(
+            status_code=507,
+            detail=f"Virtual capacity quota exceeded: insufficient space for {size_bytes} bytes on reachable nodes",
+        )
+
+    object_id = str(uuid.uuid4())
+    written: List[str] = []
+    for node in chosen:
+        # Key is the object_id, never the untrusted filename.
+        try:
+            adp.put_object(node["node_id"], object_id, file_bytes)
+            written.append(node["node_id"])
+        except Exception as exc:
+            log.warning("Replica write to %s failed: %s", node["node_id"], exc)
+    if not written:
+        raise HTTPException(status_code=500, detail=f"Failed to store object on any of {[n['node_id'] for n in chosen]}")
+
+    # Metadata only after the storage writes succeeded.
+    now_iso = datetime.now(timezone.utc).isoformat()
+    status = "ok" if len(written) >= required_replica_count else "at_risk"
+    create_object_and_replica(db, {
+        "object_id": object_id, "object_name": filename, "size_bytes": size_bytes,
+        "criticality": criticality, "access_count": 0, "access_frequency_normalized": 0.0,
+        "origin_node_id": written[0], "checksum_sha256": checksum,
+        "required_replica_count": required_replica_count, "status": status,
+        "created_at": now_iso, "updated_at": now_iso, "last_access_at": None,
+    }, {
+        "replica_id": str(uuid.uuid4()), "object_id": object_id, "node_id": written[0],
+        "checksum_sha256": checksum, "verified": 1, "is_authoritative": 1, "status": "valid",
+        "created_at": now_iso, "verified_at": now_iso,
+    })
+    for nid in written[1:]:
+        db.execute(
+            """INSERT INTO replicas (replica_id, object_id, node_id, checksum_sha256, verified,
+               is_authoritative, status, created_at, verified_at) VALUES (?, ?, ?, ?, 1, 0, 'valid', ?, ?)""",
+            (str(uuid.uuid4()), object_id, nid, checksum, now_iso, now_iso),
+        )
+    db.commit()
+    return {
+        "object_id": object_id, "checksum": checksum, "checksum_sha256": checksum,
+        "object_name": filename, "size_bytes": size_bytes, "criticality": criticality,
+        "required_replica_count": required_replica_count, "origin_node_id": written[0],
+        "status": status, "replica_node_ids": written,
+    }
+
+
 def create_app(
     cfg: AppConfig | None = None,
     adapter: StorageAdapter | None = None,
@@ -186,14 +272,16 @@ def create_app(
         app.state.adapter = _adp
         app.state.clock = _clock
         app.state.config = current_cfg
-        _worker_task = None
+        tasks = []
         if current_cfg.app.worker_enabled:
-            _worker_task = asyncio.create_task(run_worker(app.state))
+            tasks.append(asyncio.create_task(run_worker(app.state)))
+            if current_cfg.app.monitor_interval_s > 0:
+                tasks.append(asyncio.create_task(run_monitor(app.state)))
         yield
-        if _worker_task is not None:
-            _worker_task.cancel()
+        for task in tasks:
+            task.cancel()
             try:
-                await _worker_task
+                await task
             except asyncio.CancelledError:
                 pass
 
@@ -219,7 +307,7 @@ def create_app(
         db: sqlite3.Connection = Depends(get_db_session),
     ):
         current_adp = adapter or adp
-        reachabilities = current_adp.check_all_nodes()
+        reachabilities = current_adp.check_all_nodes(cached=True)
         capacities = get_nodes_with_capacity(db)
 
         results = []
@@ -236,7 +324,10 @@ def create_app(
                 db_status = "healthy"
                 db_risk = 0.0
 
-            if r.fenced:
+            if db_status in ADMIN_STATES:
+                eff_status = db_status  # operator decision (isolate / cut off / repair) wins
+                eff_risk = db_risk
+            elif r.fenced:
                 eff_status = "fenced"
                 eff_risk = 1.0
             elif not r.reachable:
@@ -270,85 +361,7 @@ def create_app(
     ):
         current_adp = adapter or adp
         filename, file_bytes, criticality, required_replica_count = await parse_multipart_upload(request)
-
-        # Stream computing SHA-256 while processing data
-        hasher = hashlib.sha256()
-        chunk_size = 65536
-        for offset in range(0, len(file_bytes), chunk_size):
-            hasher.update(file_bytes[offset:offset + chunk_size])
-        checksum = hasher.hexdigest()
-        size_bytes = len(file_bytes)
-
-        # Check node reachability and filter candidates
-        reachabilities = current_adp.check_all_nodes()
-        reachable_node_ids = [n.node_id for n in reachabilities if n.reachable and not n.fenced]
-
-        if not reachable_node_ids:
-            raise HTTPException(status_code=503, detail="No reachable storage nodes available")
-
-        # Initial placement: pick reachable node with the most free virtual capacity
-        chosen_node = choose_initial_placement(db, reachable_node_ids, size_bytes)
-        if not chosen_node:
-            raise HTTPException(
-                status_code=507,
-                detail=f"Virtual capacity quota exceeded: insufficient space for {size_bytes} bytes on reachable nodes",
-            )
-
-        chosen_node_id = chosen_node["node_id"]
-        object_id = str(uuid.uuid4())
-
-        # Store through the storage adapter using object_id as key (never untrusted filename)
-        try:
-            current_adp.put_object(chosen_node_id, object_id, file_bytes)
-        except Exception as exc:
-            raise HTTPException(
-                status_code=500,
-                detail=f"Failed to store object on node '{chosen_node_id}': {exc}",
-            )
-
-        # Record metadata in SQLite only after storage write succeeds
-        now_iso = datetime.now(timezone.utc).isoformat()
-        object_data = {
-            "object_id": object_id,
-            "object_name": filename,
-            "size_bytes": size_bytes,
-            "criticality": criticality,
-            "access_count": 0,
-            "access_frequency_normalized": 0.0,
-            "origin_node_id": chosen_node_id,
-            "checksum_sha256": checksum,
-            "required_replica_count": required_replica_count,
-            "status": "ok",
-            "created_at": now_iso,
-            "updated_at": now_iso,
-            "last_access_at": None,
-        }
-
-        replica_data = {
-            "replica_id": str(uuid.uuid4()),
-            "object_id": object_id,
-            "node_id": chosen_node_id,
-            "checksum_sha256": checksum,
-            "verified": 1,
-            "is_authoritative": 1,
-            "status": "valid",
-            "created_at": now_iso,
-            "verified_at": now_iso,
-        }
-
-        create_object_and_replica(db, object_data, replica_data)
-
-        return UploadResponse(
-            object_id=object_id,
-            checksum=checksum,
-            checksum_sha256=checksum,
-            object_name=filename,
-            size_bytes=size_bytes,
-            criticality=criticality,
-            required_replica_count=required_replica_count,
-            origin_node_id=chosen_node_id,
-            status="ok",
-        )
+        return UploadResponse(**store_new_object(db, current_adp, filename, file_bytes, criticality, required_replica_count))
 
     @application.get("/objects/{object_id}/download")
     def download_object(
@@ -361,27 +374,39 @@ def create_app(
         if not obj:
             raise HTTPException(status_code=404, detail=f"Object '{object_id}' not found")
 
-        # Find a valid, verified replica on a reachable node
-        valid_replica = None
-        for replica in obj.get("replicas", []):
-            if replica["verified"] and replica["status"] == "valid":
-                node_status = current_adp.check_node_connectivity(replica["node_id"])
-                if node_status.reachable and not node_status.fenced:
-                    valid_replica = replica
-                    break
+        # Serve from a valid replica on a reachable node that is in service, healthy nodes
+        # first. Every read is verified: a copy that fails SHA-256 is marked corrupt and
+        # the next copy is tried, so a damaged node never hands bad bytes to a client.
+        node_status_map = {nid: n["status"] for nid, n in get_nodes_with_capacity(db).items()}
+        candidates = [
+            r for r in obj.get("replicas", [])
+            if r["verified"] and r["status"] == "valid" and node_status_map.get(r["node_id"], "healthy") not in ADMIN_STATES
+        ]
+        candidates.sort(key=lambda r: node_status_map.get(r["node_id"], "healthy") != "healthy")
+        data = None
+        last_error: Optional[Exception] = None
+        for replica in candidates:
+            reach = current_adp.check_node_connectivity(replica["node_id"])
+            if not reach.reachable or reach.fenced:
+                continue
+            try:
+                blob = current_adp.get_object(replica["node_id"], object_id)
+            except Exception as exc:
+                last_error = exc
+                continue
+            if hashlib.sha256(blob).hexdigest() == obj["checksum_sha256"]:
+                data = blob
+                break
+            from app.jobs.evacuation import _mark_replica_corrupt
+            _mark_replica_corrupt(db, object_id, replica["node_id"])
+            record_event(db, replica["node_id"], "read", f"Read of {obj['object_name']} failed SHA-256: copy marked corrupt, served from another replica")
 
-        if not valid_replica:
+        if data is None:
+            if last_error is not None:
+                raise HTTPException(status_code=500, detail=f"Failed to retrieve object from storage: {last_error}")
             raise HTTPException(
                 status_code=503,
                 detail="No healthy verified replica is available on any reachable storage node",
-            )
-
-        try:
-            data = current_adp.get_object(valid_replica["node_id"], object_id)
-        except Exception as exc:
-            raise HTTPException(
-                status_code=500,
-                detail=f"Failed to retrieve object from storage: {exc}",
             )
 
         # Increment access count and normalize access frequency
@@ -456,186 +481,10 @@ def create_app(
     ) -> Dict[str, Any]:
         if mode not in ("priority", "fifo"):
             raise HTTPException(status_code=400, detail=f"Invalid mode '{mode}'. Use 'priority' or 'fifo'.")
-
-        capacities = get_nodes_with_capacity(db)
-        if node_id not in capacities:
+        if node_id not in get_nodes_with_capacity(db):
             raise HTTPException(status_code=404, detail=f"Node '{node_id}' not found")
-
-        # Find all objects with a replica on this node
-        cursor = db.execute(
-            """
-            SELECT o.object_id
-            FROM objects o
-            JOIN replicas r ON r.object_id = o.object_id
-            WHERE r.node_id = ?
-            GROUP BY o.object_id
-            ORDER BY MIN(o.created_at) ASC, MIN(o.rowid) ASC
-            """,
-            (node_id,),
-        )
-        object_ids = [row[0] for row in cursor.fetchall()]
-
-        # Objects that already have an active job
-        active_cursor = db.execute(
-            "SELECT DISTINCT object_id FROM migration_jobs WHERE status IN ('queued','running','verifying')"
-        )
-        active_objects = {row[0] for row in active_cursor.fetchall()}
-
-        # Build ranked/fifo list
-        if not object_ids:
-            return {"node_id": node_id, "mode": mode, "jobs": []}
-
-        all_items, _ = list_objects(db, limit=10000, offset=0)
-
-        current_adp = adapter or adp
-        from app.jobs.rereplication import fallback_evacuation_jobs, find_surviving_replicas, is_node_hard_failed
-
-        node_failed = is_node_hard_failed(current_adp, node_id, db)
-        if node_failed:
-            # Fallback active evacuation jobs for this node to re_replicate
-            fallback_evacuation_jobs(db, current_adp, node_id, _clock, current_cfg)
-
-            candidates = []
-            for oid in object_ids:
-                if oid in active_objects:
-                    continue
-                surviving = find_surviving_replicas(db, current_adp, oid, exclude_node_ids={node_id})
-                if not surviving:
-                    from app.jobs.evacuation import _set_object_status
-                    _set_object_status(db, oid, "lost")
-                    log.error("ALERT: Object %s is lost: node %s hard-failed with zero surviving replicas", oid, node_id)
-                else:
-                    candidates.append((oid, surviving[0]["node_id"]))
-
-            if not candidates:
-                return {"node_id": node_id, "mode": mode, "jobs": []}
-
-            cand_oids = {c[0] for c in candidates}
-            obj_map = {o["object_id"]: o for o in all_items if o["object_id"] in cand_oids}
-            cand_sources = {c[0]: c[1] for c in candidates}
-
-            if mode == "priority":
-                all_cap = get_nodes_with_capacity(db)
-                reachabilities = current_adp.check_all_nodes()
-                reachable_map = {r.node_id: r for r in reachabilities}
-                healthy_node_ids = [
-                    nid for nid, cap in all_cap.items()
-                    if reachable_map.get(nid) and reachable_map[nid].reachable
-                    and not reachable_map[nid].fenced
-                    and cap.get("status") == "healthy"
-                ]
-                for obj in obj_map.values():
-                    nc = all_cap.get(cand_sources[obj["object_id"]], {})
-                    obj["_node_risk_score"] = float(nc.get("risk_score", 0.0))
-                w = current_cfg.weights
-                ordered = rank_objects(
-                    list(obj_map.values()),
-                    healthy_node_ids=healthy_node_ids,
-                    w1=w.w1_criticality,
-                    w2=w.w2_access_frequency,
-                    w3=w.w3_node_risk,
-                    w4=w.w4_redundancy,
-                    gamma=current_cfg.policy.gamma,
-                    use_rate=False,
-                )
-            else:
-                ordered = [obj_map[oid] for oid in object_ids if oid in obj_map]
-
-            now_iso = _clock.now_iso()
-            jobs_created = []
-            for obj in ordered:
-                oid = obj["object_id"]
-                priority_score = float(obj.get("priority", 0.0)) if mode == "priority" else 0.0
-                jid = create_job(
-                    db,
-                    job_type="re_replicate",
-                    object_id=oid,
-                    source_node_id=cand_sources[oid],
-                    target_node_id="",
-                    priority_score=priority_score,
-                    now=now_iso,
-                )
-                jobs_created.append({
-                    "job_id": jid,
-                    "object_id": oid,
-                    "priority_score": priority_score,
-                    "status": "queued",
-                })
-            return {"node_id": node_id, "mode": mode, "jobs": jobs_created}
-
-        obj_map = {o["object_id"]: o for o in all_items if o["object_id"] in set(object_ids)}
-
-        if mode == "priority":
-            current_adp = adapter or adp
-            all_cap = get_nodes_with_capacity(db)
-            reachabilities = current_adp.check_all_nodes()
-            reachable_map = {r.node_id: r for r in reachabilities}
-            healthy_node_ids = [
-                nid for nid, cap in all_cap.items()
-                if reachable_map.get(nid) and reachable_map[nid].reachable
-                and not reachable_map[nid].fenced
-                and cap.get("status") == "healthy"
-            ]
-            for obj in obj_map.values():
-                nc = all_cap.get(next(
-                    (r["node_id"] for r in obj.get("replicas", []) if r.get("is_authoritative")),
-                    node_id
-                ), {})
-                obj["_node_risk_score"] = float(nc.get("risk_score", 0.0))
-            w = current_cfg.weights
-            ranked = rank_objects(
-                list(obj_map.values()),
-                healthy_node_ids=healthy_node_ids,
-                w1=w.w1_criticality,
-                w2=w.w2_access_frequency,
-                w3=w.w3_node_risk,
-                w4=w.w4_redundancy,
-                gamma=current_cfg.policy.gamma,
-                use_rate=False,
-            )
-            ordered = ranked
-        else:
-            # fifo: sort by object created_at ascending (preserving creation order)
-            ordered = [obj_map[oid] for oid in object_ids if oid in obj_map]
-
-        now_iso = _clock.now_iso()
-        jobs_created = []
-        for i, obj in enumerate(ordered):
-            oid = obj["object_id"]
-            if oid in active_objects:
-                continue
-            priority_score = float(obj.get("priority", 0.0)) if mode == "priority" else 0.0
-            # Find the best target: any healthy node not currently holding a verified replica
-            all_nodes_list = list(capacities.values())
-            existing_replicas = obj.get("replicas", [])
-            destinations = select_destinations(
-                source_node_id=node_id,
-                object_size_bytes=int(obj["size_bytes"]),
-                existing_replicas=existing_replicas,
-                candidate_nodes=all_nodes_list,
-                max_destination_risk=current_cfg.policy.max_destination_risk,
-                max_destination_load=current_cfg.policy.max_destination_load,
-                reserve_margin_bytes=current_cfg.policy.reserve_margin_bytes,
-                needed=1,
-            )
-            target_node_id = destinations[0]["node_id"] if destinations else ""
-            jid = create_job(
-                db,
-                job_type="evacuate",
-                object_id=oid,
-                source_node_id=node_id,
-                target_node_id=target_node_id,
-                priority_score=priority_score,
-                now=now_iso,
-            )
-            jobs_created.append({
-                "job_id": jid,
-                "object_id": oid,
-                "priority_score": priority_score,
-                "status": "queued",
-            })
-
-        return {"node_id": node_id, "mode": mode, "jobs": jobs_created}
+        # Plan first (predicted destination per object), then enqueue in execution order.
+        return enqueue_recovery(db, adapter or adp, current_cfg, _clock, node_id, mode)
 
     # ------------------------------------------------------------------
     # GET /recovery/status  (Phase 6a)
@@ -646,6 +495,7 @@ def create_app(
         db: sqlite3.Connection = Depends(get_db_session),
     ) -> Dict[str, Any]:
         jobs = list_recent_jobs(db, limit=limit)
+        names = dict(db.execute("SELECT object_id, object_name FROM objects").fetchall())
         summary: Dict[str, int] = {}
         enriched = []
         for j in jobs:
@@ -655,6 +505,7 @@ def create_app(
             enriched.append({
                 "job_id": j["job_id"],
                 "object_id": j["object_id"],
+                "object_name": names.get(j["object_id"]),
                 "status": status,
                 "source_node_id": j["source_node_id"],
                 "target_node_id": j["target_node_id"],
@@ -664,6 +515,18 @@ def create_app(
                 "verification_result": j["verification_result"],
                 "error_message": j["error_message"],
                 "redundancy_status": r_status,
+                # Scale-out additions: what the planner predicted and what the engine measured.
+                "job_type": j.get("job_type"),
+                "predicted_target_node_id": j.get("predicted_target_node_id"),
+                "prediction_match": (
+                    j.get("target_node_id") == j.get("predicted_target_node_id")
+                    if status == "succeeded" and j.get("predicted_target_node_id") else None
+                ),
+                **{k: j.get(k) for k in (
+                    "chunks_total", "wire_bytes", "duration_ms", "ttfb_ms", "throughput_bps",
+                    "compression_ratio", "peak_buffer_bytes", "retransmits", "link_type",
+                    "started_at", "finished_at",
+                )},
             })
         cursor = db.execute("SELECT object_id FROM objects WHERE status = 'lost'")
         lost_objects = [row[0] for row in cursor.fetchall()]
@@ -774,6 +637,243 @@ def create_app(
             "runs": runs,
             "summary": data.get("summary", {}) if isinstance(data, dict) else {},
         }
+
+    # ==================================================================
+    # Scale-out: cluster view, failure prediction, damage & remediation
+    # ==================================================================
+    def _require_dev() -> None:
+        import os
+        if (os.getenv("ENV") or current_cfg.app.env) != "development":
+            raise HTTPException(status_code=403, detail="Only permitted in development mode (ENV=development)")
+
+    def _known_node(db: sqlite3.Connection, node_id: str) -> None:
+        if node_id not in get_nodes_with_capacity(db):
+            raise HTTPException(status_code=404, detail=f"Node '{node_id}' not found")
+
+    @application.get("/cluster")
+    def cluster_view(
+        adp: StorageAdapter = Depends(get_adapter),
+        db: sqlite3.Connection = Depends(get_db_session),
+    ) -> Dict[str, Any]:
+        """Everything the live map needs in one call."""
+        current_adp = adapter or adp
+        caps = get_nodes_with_capacity(db)
+        reach = {r.node_id: r for r in current_adp.check_all_nodes(cached=True)}
+        corrupt = corrupt_counts(db)
+        active = {}
+        open_jobs = db.execute(
+            "SELECT source_node_id, target_node_id FROM migration_jobs WHERE status IN ('queued','running','verifying')"
+        ).fetchall()
+        for src, tgt in open_jobs:
+            for nid in (src, tgt):
+                if nid:
+                    active[nid] = active.get(nid, 0) + 1
+        nodes = []
+        for nid in sorted(reach, key=_num):
+            if nid not in caps:
+                continue
+            n, r = caps[nid], reach[nid]
+            if n["status"] in ADMIN_STATES:
+                status = n["status"]
+            elif r.fenced:
+                status = "fenced"
+            elif not r.reachable:
+                status = "failed"
+            else:
+                status = n["status"]
+            faults = getattr(current_adp, "faults", {}).get(nid, {})
+            nodes.append({
+                **{k: n[k] for k in ("node_id", "rack", "virtual_capacity_bytes", "used_bytes", "free_bytes", "risk_score", "replica_count")},
+                "status": status,
+                "reachable": r.reachable,
+                "fenced": r.fenced,
+                "latency_ms": faults.get("latency_ms", r.latency_ms) if r.reachable else None,
+                "faults": faults,
+                "corrupt_replicas": corrupt.get(nid, 0),
+                "active_jobs": active.get(nid, 0),
+                "recommendation": recommend_action(status, r.reachable, faults, corrupt.get(nid, 0), n["replica_count"]),
+            })
+        obj_rows = db.execute("SELECT status, COUNT(*), COALESCE(SUM(size_bytes), 0) FROM objects GROUP BY status").fetchall()
+        return {
+            "backend": current_cfg.storage.backend,
+            "auto_heal": current_cfg.app.auto_heal,
+            "racks": sorted({n["rack"] for n in nodes if n["rack"]}),
+            "nodes": nodes,
+            "jobs_active": len(open_jobs),
+            "objects": {row[0]: {"count": row[1], "bytes": row[2]} for row in obj_rows},
+            "transfer_config": current_cfg.transfer.model_dump(),
+            "reserve_margin_bytes": current_cfg.policy.reserve_margin_bytes,
+        }
+
+    @application.get("/plan/{node_id}")
+    def plan_node(
+        node_id: str,
+        mode: str = Query(default="priority"),
+        assume_failed: Optional[bool] = Query(default=None, description="true = what if it died right now"),
+        adp: StorageAdapter = Depends(get_adapter),
+        db: sqlite3.Connection = Depends(get_db_session),
+    ) -> Dict[str, Any]:
+        """Predicts where every object on the node would go. Read-only."""
+        if mode not in ("priority", "fifo"):
+            raise HTTPException(status_code=400, detail="mode must be priority or fifo")
+        _known_node(db, node_id)
+        return predict_recovery(db, adapter or adp, current_cfg, node_id, mode=mode, assume_failed=assume_failed)
+
+    @application.get("/what-if")
+    def what_if(
+        adp: StorageAdapter = Depends(get_adapter),
+        db: sqlite3.Connection = Depends(get_db_session),
+    ) -> List[Dict[str, Any]]:
+        """Blast radius of losing each node right now."""
+        return what_if_matrix(db, adapter or adp, current_cfg)
+
+    @application.post("/nodes/{node_id}/damage")
+    def damage_node(
+        node_id: str,
+        kind: str = Query(..., description="degrade | corrupt | crash"),
+        count: int = Query(default=3, ge=1, le=100, description="objects to corrupt (kind=corrupt)"),
+        adp: StorageAdapter = Depends(get_adapter),
+        db: sqlite3.Connection = Depends(get_db_session),
+    ) -> Dict[str, Any]:
+        _require_dev()
+        _known_node(db, node_id)
+        if kind not in DAMAGE_KINDS:
+            raise HTTPException(status_code=400, detail=f"kind must be one of {list(DAMAGE_KINDS)}")
+        try:
+            return inject_damage(db, adapter or adp, node_id, kind, count)
+        except (ConnectionError, KeyError) as exc:
+            raise HTTPException(status_code=409, detail=f"Cannot damage {node_id}: {exc}")
+
+    @application.post("/nodes/{node_id}/scrub")
+    def scrub(
+        node_id: str,
+        adp: StorageAdapter = Depends(get_adapter),
+        db: sqlite3.Connection = Depends(get_db_session),
+    ) -> Dict[str, Any]:
+        _known_node(db, node_id)
+        try:
+            return scrub_node(db, adapter or adp, node_id)
+        except ConnectionError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+
+    @application.post("/nodes/{node_id}/{action}")
+    def node_action(
+        node_id: str,
+        action: str,
+        adp: StorageAdapter = Depends(get_adapter),
+        db: sqlite3.Connection = Depends(get_db_session),
+    ) -> Dict[str, Any]:
+        """isolate | cutoff | repair | rejoin."""
+        if action not in ("isolate", "cutoff", "repair", "rejoin"):
+            raise HTTPException(status_code=404, detail=f"Unknown action '{action}'")
+        _known_node(db, node_id)
+        try:
+            return apply_action(db, adapter or adp, current_cfg, _clock, node_id, action)
+        except RemediationError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+
+    @application.post("/autoheal")
+    def set_autoheal(enabled: bool = Query(...)) -> Dict[str, Any]:
+        current_cfg.app.auto_heal = enabled
+        return {"auto_heal": enabled}
+
+    @application.get("/events")
+    def events(
+        limit: int = Query(default=50, ge=1, le=500),
+        db: sqlite3.Connection = Depends(get_db_session),
+    ) -> List[Dict[str, Any]]:
+        return list_events(db, limit=limit)
+
+    @application.get("/transfers/live")
+    def transfers_live() -> Dict[str, Any]:
+        """In-flight transfers (progress, rate, buffer) and recently finished ones."""
+        snap = transfer_engine.live_snapshot()
+        done = [t for t in snap["recent"] if t.get("status") == "succeeded" and t.get("bytes_raw")]
+        ttfb = sorted(t["ttfb_ms"] for t in done)
+        snap["aggregate"] = {
+            "completed": len(done),
+            "failed": sum(1 for t in snap["recent"] if t.get("status") == "failed"),
+            "bytes_moved": sum(t["bytes_raw"] for t in done),
+            "wire_bytes": sum(t["wire_bytes"] for t in done),
+            "mean_throughput_bps": sum(t["throughput_bps"] for t in done) / len(done) if done else 0.0,
+            "mean_ttfb_ms": sum(ttfb) / len(ttfb) if ttfb else 0.0,
+            "p95_ttfb_ms": ttfb[min(len(ttfb) - 1, int(0.95 * len(ttfb)))] if ttfb else 0.0,
+            "max_peak_buffer_bytes": max((t["peak_buffer_bytes"] for t in done), default=0),
+            "retransmits": sum(t["retransmits"] for t in done),
+        }
+        return snap
+
+    @application.get("/transfers/frame/{object_id}")
+    def frame_inspector(
+        object_id: str,
+        adp: StorageAdapter = Depends(get_adapter),
+        db: sqlite3.Connection = Depends(get_db_session),
+    ) -> Dict[str, Any]:
+        """Shows the intermediate form: the first frame this object would travel as."""
+        current_adp = adapter or adp
+        obj = get_object(db, object_id)
+        if not obj:
+            raise HTTPException(status_code=404, detail=f"Object '{object_id}' not found")
+        tcfg = current_cfg.transfer
+        for rep in obj["replicas"]:
+            if rep["status"] != "valid":
+                continue
+            try:
+                first = next(iter(current_adp.iter_chunks(rep["node_id"], object_id, tcfg.chunk_size_bytes)), b"")
+            except Exception:
+                continue
+            chunks = max(1, -(-int(obj["size_bytes"]) // tcfg.chunk_size_bytes))
+            frame = transfer_engine.encode_frame(0, chunks, first, tcfg.compression)
+            return {
+                "object_id": object_id,
+                "object_name": obj["object_name"],
+                "read_from": rep["node_id"],
+                "size_bytes": obj["size_bytes"],
+                "chunk_size": tcfg.chunk_size_bytes,
+                "total_chunks": chunks,
+                "header_bytes_total": chunks * transfer_engine.HEADER_SIZE,
+                "header_overhead_pct": round(100 * chunks * transfer_engine.HEADER_SIZE / max(1, obj["size_bytes"]), 4),
+                "object_sha256": obj["checksum_sha256"],
+                "frame": transfer_engine.describe_frame(frame),
+            }
+        raise HTTPException(status_code=503, detail="No readable replica")
+
+    @application.post("/demo/seed")
+    def demo_seed(
+        count: int = Query(default=48, ge=1, le=300),
+        adp: StorageAdapter = Depends(get_adapter),
+        db: sqlite3.Connection = Depends(get_db_session),
+    ) -> Dict[str, Any]:
+        """Uploads a mixed demo dataset (compressible text + incompressible binary)."""
+        _require_dev()
+        from app.services.demo_data import demo_files
+
+        stored = [store_new_object(db, adapter or adp, name, data, crit, reps) for name, data, crit, reps in demo_files(count)]
+        record_event(db, None, "seed", f"Seeded {len(stored)} demo objects ({sum(s['size_bytes'] for s in stored) / 1048576:.0f} MiB before replication)")
+        return {"stored": len(stored), "bytes": sum(s["size_bytes"] for s in stored)}
+
+    @application.post("/demo/reset")
+    def demo_reset(
+        adp: StorageAdapter = Depends(get_adapter),
+        db: sqlite3.Connection = Depends(get_db_session),
+    ) -> Dict[str, Any]:
+        """Empties metadata and every node, heals all damage. Refused while data is moving."""
+        _require_dev()
+        current_adp = adapter or adp
+        if transfer_engine.live_snapshot()["active"]:
+            raise HTTPException(status_code=409, detail="Transfers in progress; reset when they finish")
+        for table in ("object_leases", "migration_jobs", "replicas", "objects", "telemetry", "predictions", "cluster_events"):
+            db.execute(f"DELETE FROM {table}")
+        db.execute("UPDATE nodes SET status = 'healthy', risk_score = 0.0")
+        db.commit()
+        for nid in current_adp.node_ids:
+            current_adp.unfence_node(nid)
+            current_adp.set_node_reachability(nid, True)
+            current_adp.faults.pop(nid, None)
+            current_adp.wipe_node(nid)
+        transfer_engine.clear_registry()
+        record_event(db, None, "reset", "Cluster reset: all nodes healthy and empty")
+        return {"reset": True}
 
     return application
 

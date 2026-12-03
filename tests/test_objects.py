@@ -318,15 +318,18 @@ def test_initial_placement_and_get_nodes_capacity(test_setup):
     )
     assert resp.status_code == 200
     assert resp.json()["origin_node_id"] == "node-2"
+    # required_replica_count=2: the second copy goes to the next-most-free node (node-3)
+    assert resp.json()["replica_node_ids"] == ["node-2", "node-3"]
+    assert adapter.get_object("node-3", resp.json()["object_id"]) == b"x" * 1000
 
-    # GET /nodes should reflect node-2 free_bytes = 10000 - 1000 = 9000
+    # GET /nodes reflects both copies: node-2 10000-1000, node-3 7000-1000
     nodes_resp = client.get("/nodes")
     assert nodes_resp.status_code == 200
     nodes = {n["node_id"]: n for n in nodes_resp.json()}
     assert nodes["node-2"]["virtual_capacity_bytes"] == 10000
     assert nodes["node-2"]["free_bytes"] == 9000
     assert nodes["node-1"]["free_bytes"] == 5000
-    assert nodes["node-3"]["free_bytes"] == 7000
+    assert nodes["node-3"]["free_bytes"] == 6000
 
     # Fence node-2, now highest free among reachable is node-3 (7000)
     adapter.fence_node("node-2")

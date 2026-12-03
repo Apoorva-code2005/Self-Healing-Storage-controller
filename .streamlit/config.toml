@@ -1,0 +1,25 @@
+# Look & feel: warm paper, navy ink, the three rack colours carry the identity (see dashboard/scale_views.py)
+[theme]
+base = "light"
+primaryColor = "#2a2c72"
+backgroundColor = "#fbf7f0"
+secondaryBackgroundColor = "#f3ecdf"
+textColor = "#1b1d36"
+borderColor = "#e6dcc9"
+linkColor = "#2a2c72"
+baseRadius = "0.85rem"
+showWidgetBorder = true
+font = "Instrument Sans:https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600;700&display=swap"
+headingFont = "Bricolage Grotesque:https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,600;12..96,800&display=swap"
+codeFont = "JetBrains Mono:https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600&display=swap"
+# status colours (good / warning / serious / critical), reserved for health
+greenColor = "#0aac23"
+yellowColor = "#fbb315"
+orangeColor = "#f18a59"
+redColor = "#dc3c3d"
+
+[theme.sidebar]
+backgroundColor = "#f3ecdf"
+
+[client]
+toolbarMode = "minimal"
