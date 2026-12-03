@@ -72,6 +72,13 @@ def select_destinations(
     sorted by descending free_bytes then ascending node_id for determinism.
     """
     already_held = _existing_replica_node_ids(existing_replicas)
+    # Racks that already hold a good copy on a healthy node: a new copy should go elsewhere,
+    # so one rack outage cannot take out every replica (HDFS/Ceph-style failure-domain spread).
+    by_id = {n["node_id"]: n for n in candidate_nodes}
+    held_racks = {
+        by_id[nid].get("rack") for nid in already_held
+        if nid in by_id and by_id[nid].get("status", "healthy") == "healthy" and by_id[nid].get("rack")
+    }
     feasible = []
 
     for node in candidate_nodes:
@@ -104,8 +111,8 @@ def select_destinations(
 
         feasible.append(node)
 
-    # Sort descending free_bytes, then ascending node_id for determinism
-    feasible.sort(key=lambda n: (-int(n.get("free_bytes", 0)), n["node_id"]))
+    # Prefer a new rack, then descending free_bytes, then ascending node_id for determinism
+    feasible.sort(key=lambda n: (n.get("rack") in held_racks, -int(n.get("free_bytes", 0)), n["node_id"]))
 
     return feasible[:needed]
 

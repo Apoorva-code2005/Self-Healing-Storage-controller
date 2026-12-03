@@ -2,39 +2,57 @@ app:
   name: "self-healing-storage"
   version: "0.1.0"
   env: "development"
+  monitor_interval_s: 2.0   # health monitor + background scrub period
+  scrub_batch: 25           # replicas re-hashed per monitor tick
+  auto_heal: false          # true = controller applies the recommended action by itself
 
+# 15 storage nodes in 3 racks (failure domains). Replicas of an object are spread
+# across racks, so losing a whole rack still leaves a copy for 2-replica objects.
+# Endpoints are used by the "s3" backend (docker compose up -d); the "local"
+# backend stores each node in data/nodes/<node-id>/ instead.
 nodes:
-  - id: "node-1"
-    name: "Node 1"
-    endpoint_url: "http://127.0.0.1:9001"
-    access_key: "minioadmin"
-    secret_key: "minioadmin"
-    region: "us-east-1"
-    virtual_capacity_bytes: 10737418240  # 10 GiB virtual quota per Section 7.4
-  - id: "node-2"
-    name: "Node 2"
-    endpoint_url: "http://127.0.0.1:9002"
-    access_key: "minioadmin"
-    secret_key: "minioadmin"
-    region: "us-east-1"
-    virtual_capacity_bytes: 10737418240  # 10 GiB virtual quota per Section 7.4
-  - id: "node-3"
-    name: "Node 3"
-    endpoint_url: "http://127.0.0.1:9003"
-    access_key: "minioadmin"
-    secret_key: "minioadmin"
-    region: "us-east-1"
-    virtual_capacity_bytes: 10737418240  # 10 GiB virtual quota per Section 7.4
+  - {id: "node-1",  name: "Node 1",  rack: "rack-A", endpoint_url: "http://127.0.0.1:9001", access_key: "minioadmin", secret_key: "minioadmin", region: "us-east-1", virtual_capacity_bytes: 67108864}
+  - {id: "node-2",  name: "Node 2",  rack: "rack-A", endpoint_url: "http://127.0.0.1:9002", access_key: "minioadmin", secret_key: "minioadmin", region: "us-east-1", virtual_capacity_bytes: 67108864}
+  - {id: "node-3",  name: "Node 3",  rack: "rack-A", endpoint_url: "http://127.0.0.1:9003", access_key: "minioadmin", secret_key: "minioadmin", region: "us-east-1", virtual_capacity_bytes: 67108864}
+  - {id: "node-4",  name: "Node 4",  rack: "rack-A", endpoint_url: "http://127.0.0.1:9004", access_key: "minioadmin", secret_key: "minioadmin", region: "us-east-1", virtual_capacity_bytes: 67108864}
+  - {id: "node-5",  name: "Node 5",  rack: "rack-A", endpoint_url: "http://127.0.0.1:9005", access_key: "minioadmin", secret_key: "minioadmin", region: "us-east-1", virtual_capacity_bytes: 67108864}
+  - {id: "node-6",  name: "Node 6",  rack: "rack-B", endpoint_url: "http://127.0.0.1:9006", access_key: "minioadmin", secret_key: "minioadmin", region: "us-east-1", virtual_capacity_bytes: 67108864}
+  - {id: "node-7",  name: "Node 7",  rack: "rack-B", endpoint_url: "http://127.0.0.1:9007", access_key: "minioadmin", secret_key: "minioadmin", region: "us-east-1", virtual_capacity_bytes: 67108864}
+  - {id: "node-8",  name: "Node 8",  rack: "rack-B", endpoint_url: "http://127.0.0.1:9008", access_key: "minioadmin", secret_key: "minioadmin", region: "us-east-1", virtual_capacity_bytes: 67108864}
+  - {id: "node-9",  name: "Node 9",  rack: "rack-B", endpoint_url: "http://127.0.0.1:9009", access_key: "minioadmin", secret_key: "minioadmin", region: "us-east-1", virtual_capacity_bytes: 67108864}
+  - {id: "node-10", name: "Node 10", rack: "rack-B", endpoint_url: "http://127.0.0.1:9010", access_key: "minioadmin", secret_key: "minioadmin", region: "us-east-1", virtual_capacity_bytes: 67108864}
+  - {id: "node-11", name: "Node 11", rack: "rack-C", endpoint_url: "http://127.0.0.1:9011", access_key: "minioadmin", secret_key: "minioadmin", region: "us-east-1", virtual_capacity_bytes: 67108864}
+  - {id: "node-12", name: "Node 12", rack: "rack-C", endpoint_url: "http://127.0.0.1:9012", access_key: "minioadmin", secret_key: "minioadmin", region: "us-east-1", virtual_capacity_bytes: 67108864}
+  - {id: "node-13", name: "Node 13", rack: "rack-C", endpoint_url: "http://127.0.0.1:9013", access_key: "minioadmin", secret_key: "minioadmin", region: "us-east-1", virtual_capacity_bytes: 67108864}
+  - {id: "node-14", name: "Node 14", rack: "rack-C", endpoint_url: "http://127.0.0.1:9014", access_key: "minioadmin", secret_key: "minioadmin", region: "us-east-1", virtual_capacity_bytes: 67108864}
+  - {id: "node-15", name: "Node 15", rack: "rack-C", endpoint_url: "http://127.0.0.1:9015", access_key: "minioadmin", secret_key: "minioadmin", region: "us-east-1", virtual_capacity_bytes: 67108864}
+
+storage:
+  backend: "local"          # local | s3 | memory   (env STORAGE_BACKEND overrides)
+  local_root: "data/nodes"
+
+transfer:
+  chunk_size_bytes: 65536         # 64 KiB per frame (54-byte header = 0.08% overhead)
+  window_chunks: 4                # at most 4 frames in flight -> ~256 KiB RAM per transfer
+  spool_max_bytes: 1048576        # receiver keeps up to 1 MiB in RAM, spills to disk beyond
+  compression: true
+  realtime: true                  # sleep to the link speed so transfers are watchable live
+  # Throttled link model: slowed down on purpose so a node's recovery takes ~15-30 s
+  # and can be watched live (real 10 GbE would finish this dataset in well under a second).
+  intra_rack_bandwidth_bps: 786432    # 768 KiB/s inside a rack (top-of-rack switch)
+  inter_rack_bandwidth_bps: 393216    # 384 KiB/s between racks (shared, oversubscribed uplink)
+  intra_rack_latency_ms: 2.0
+  inter_rack_latency_ms: 12.0
 
 policy:
   default_replica_count: 2
-  reserve_margin_ratio: 0.10  # 10% of node virtual capacity per PRD Section 24
-  reserve_margin_bytes: 1073741824  # 1 GiB (10% of 10 GiB node virtual quota)
+  reserve_margin_ratio: 0.10
+  reserve_margin_bytes: 8388608   # 8 MiB (12.5% of a 64 MiB node) kept free on every destination
   max_destination_risk: 0.5
   max_destination_load: 0.8
   gamma: 0.0
   lease_ttl_s: 300  # scenario-clock seconds per PRD Section 7.5
-  bandwidth_bytes_per_s: 10485760  # 10 MiB/s simulated transfer rate
+  bandwidth_bytes_per_s: 10485760  # fallback link speed when no rack model applies
   evacuation_backoff_base_s: 1.0   # exponential back-off base in scenario seconds
 
 weights:

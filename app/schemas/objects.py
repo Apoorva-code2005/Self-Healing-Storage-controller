@@ -43,6 +43,7 @@ class UploadResponse(BaseModel):
     required_replica_count: int
     origin_node_id: str
     status: str = "ok"
+    replica_node_ids: List[str] = Field(default_factory=list)
 
 
 class ObjectListResponse(BaseModel):

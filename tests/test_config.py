@@ -9,25 +9,28 @@ def test_default_config_loading():
     assert config.app.name == "self-healing-storage"
     assert config.app.env == "development"
 
-    # Verify 3 nodes per Section 6.1 / FR-01
-    assert len(config.nodes) == 3
+    # Scale-out: 15 nodes in 3 racks of 5
+    assert len(config.nodes) == 15
     node_ids = [n.id for n in config.nodes]
-    assert node_ids == ["node-1", "node-2", "node-3"]
+    assert node_ids == [f"node-{i}" for i in range(1, 16)]
+    racks = [n.rack for n in config.nodes]
+    assert racks == ["rack-A"] * 5 + ["rack-B"] * 5 + ["rack-C"] * 5
 
-    # Verify 127.0.0.1 bindings and ports
-    assert config.nodes[0].endpoint_url == "http://127.0.0.1:9001"
-    assert config.nodes[1].endpoint_url == "http://127.0.0.1:9002"
-    assert config.nodes[2].endpoint_url == "http://127.0.0.1:9003"
+    # 127.0.0.1 bindings, one port per node (used by the s3 backend / docker compose)
+    for i, node in enumerate(config.nodes, start=1):
+        assert node.endpoint_url == f"http://127.0.0.1:{9000 + i}"
+        assert node.virtual_capacity_bytes == 64 * 1024 * 1024
 
-    # Verify virtual capacity quotas per Section 7.4
-    for node in config.nodes:
-        assert node.virtual_capacity_bytes == 10 * 1024 * 1024 * 1024
+    # Transfer engine defaults for the live demo
+    assert config.storage.backend in ("local", "s3", "memory")
+    assert config.transfer.chunk_size_bytes == 64 * 1024
+    assert config.transfer.inter_rack_bandwidth_bps < config.transfer.intra_rack_bandwidth_bps
 
 
 def test_policy_and_threshold_config():
     config = load_config()
     assert config.policy.default_replica_count == 2
-    assert config.policy.reserve_margin_bytes == 1073741824
+    assert config.policy.reserve_margin_bytes == 8 * 1024 * 1024
     assert config.policy.reserve_margin_ratio == 0.10
     assert config.policy.max_destination_risk == 0.5
     assert config.policy.max_destination_load == 0.8

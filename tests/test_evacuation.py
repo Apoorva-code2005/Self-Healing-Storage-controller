@@ -5,6 +5,7 @@ Uses the in-memory adapter and ScenarioClock — no Docker, no wall-clock.
 from __future__ import annotations
 
 import hashlib
+import random
 import sqlite3
 import uuid
 
@@ -232,7 +233,9 @@ def test_backoff_advances_clock():
 
 def test_clock_advances_by_bytes_over_bandwidth():
     conn = make_conn()
-    data = b"Z" * (2 * 1024 * 1024)  # 2 MiB
+    # Incompressible payload: the engine only compresses when it helps, so the wire carries
+    # raw bytes + one 54-byte frame header per 256 KiB chunk (~0.0004 s extra at 1 MiB/s).
+    data = random.Random(7).randbytes(2 * 1024 * 1024)  # 2 MiB
     adapter = make_adapter("src", "tgt")
     object_id, _ = seed_db(conn, node_ids=["src", "tgt"], object_data=data, source_node="src")
     adapter.put_object("src", object_id, data)
