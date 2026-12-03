@@ -13,6 +13,9 @@ COPY config ./config
 COPY dashboard ./dashboard
 COPY docs ./docs
 COPY models ./models
+COPY scripts ./scripts
+# the dashboard's real-time stream tab replays this Backblaze trace
+COPY data/backblaze_realtime_sample.csv ./data/
 COPY .streamlit ./.streamlit
 
 RUN useradd --create-home shs && mkdir -p /app/data && chown shs /app/data

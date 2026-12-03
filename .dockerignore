@@ -2,9 +2,9 @@
 .venv
 venv
 env
-data
+data/*
+!data/backblaze_realtime_sample.csv
 tests
-scripts
 **/__pycache__
 .pytest_cache
 .env

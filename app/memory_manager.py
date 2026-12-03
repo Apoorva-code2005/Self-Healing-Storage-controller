@@ -25,7 +25,7 @@ import threading
 import time
 from typing import Any, Callable, Deque, Dict, Iterable, List, Optional
 
-DEFAULT_NODE_IDS = ("node-1", "node-2", "node-3")
+DEFAULT_NODE_IDS = tuple(f"node-{i}" for i in range(1, 16))  # matches config/default.yaml
 MIB = 1024 * 1024
 
 
@@ -115,7 +115,7 @@ class NodeTelemetryRingBuffer:
 
     def snapshot_all(self) -> Dict[str, Dict[str, Any]]:
         with self._lock:
-            node_ids = sorted(self._buffers)
+            node_ids = sorted(self._buffers, key=lambda n: (len(n), n))  # node-2 before node-10
         return {nid: self.snapshot(nid) for nid in node_ids}
 
     def clear(self) -> None:

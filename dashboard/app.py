@@ -388,7 +388,7 @@ def render_realtime_dataset_stream(client: ControllerClient) -> None:
     with c_cfg1:
         csv_path = st.text_input("Backblaze CSV Path", value=str(DEFAULT_CSV_PATH))
     with c_cfg2:
-        seed_node = st.selectbox("Workload Target Node", options=["node-2", "node-1", "node-3"], index=0)
+        seed_node = st.selectbox("Workload Target Node", options=[f"node-{i}" for i in range(1, 16)], index=1)
     with c_cfg3:
         live_host = st.checkbox("Blend Live Host Stats", value=False)
         auto_recover = st.checkbox("Auto-Trigger Recovery on Degraded", value=True)
